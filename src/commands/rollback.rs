@@ -226,11 +226,11 @@ impl Previous {
     fn restore(&self, db: &DbManager) -> Result<(), BallError> {
         let mut pkg = self.row.to_package();
         // `insert_package` rewrites the dependency rows from this list, in the
-        // `name>=version` form it parses.
+        // `name constraint` form it parses.
         pkg.dependencies = Some(
             self.dependencies
                 .iter()
-                .map(|(dep, version)| format!("{}>={}", dep, version))
+                .map(|(dep, version)| format!("{} {}", dep, version))
                 .collect(),
         );
         db.insert_package(
@@ -359,7 +359,7 @@ mod tests {
         assert_eq!(row.install_path, old_download.extract_dir.to_string_lossy());
         assert_eq!(
             db.get_dependencies("kept").unwrap(),
-            vec![("libold".to_string(), "1.0".to_string())]
+            vec![("libold".to_string(), ">=1.0".to_string())]
         );
         // The old tree is the install again; only the new one is purged.
         assert!(old_download.extract_dir.exists());

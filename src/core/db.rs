@@ -237,6 +237,64 @@ impl DbManager {
         Ok(())
     }
 
+    /// Split a dependency line into the package name and the raw version
+    /// constraint recorded for it.
+    ///
+    /// Dependency lines use the documented `[?]name [constraint]` shape, and the
+    /// constraint may itself contain `>` (for example `>=1.2, <2.0`), so a
+    /// comparison operator cannot serve as the name/constraint separator. The
+    /// split is made on the first whitespace instead and the constraint is kept
+    /// verbatim, which preserves chained and compound forms. The no-whitespace
+    /// `name>=1.0` shape is split at the first comparison operator, and a line
+    /// without a constraint records `latest`.
+    ///
+    /// Returns `None` when the line has no name, so an empty `dep_name` is never
+    /// written to the database.
+    fn split_dependency_record(dep: &str) -> Option<(String, String)> {
+        let trimmed = dep.trim();
+        let is_optional = trimmed.starts_with('?');
+        let body = if is_optional {
+            trimmed[1..].trim_start()
+        } else {
+            trimmed
+        };
+        if body.is_empty() {
+            return None;
+        }
+
+        // A line that starts with an operator carries no name, for example the
+        // `>=1.0, <2.0` left behind when a producer drops the package name.
+        let first = body.chars().next()?;
+        if matches!(first, '>' | '<' | '=' | '^' | '~' | '*') {
+            return None;
+        }
+
+        let (name, constraint) = match body.split_once(char::is_whitespace) {
+            Some((name, constraint)) => (name, constraint.trim()),
+            None => match body.find(['>', '<', '=']) {
+                Some(index) => (&body[..index], &body[index..]),
+                None => (body, ""),
+            },
+        };
+        let name = name.trim_end();
+        if name.is_empty() {
+            return None;
+        }
+
+        let name = if is_optional {
+            format!("?{}", name)
+        } else {
+            name.to_string()
+        };
+        let version = if constraint.is_empty() {
+            "latest".to_string()
+        } else {
+            constraint.to_string()
+        };
+
+        Some((name, version))
+    }
+
     pub fn insert_package(
         &self,
         pkg: &Package,
@@ -294,12 +352,13 @@ impl DbManager {
                 })?;
 
             for dep in deps {
-                let dep_parts: Vec<&str> = dep.split('>').collect();
-                let dep_name = dep_parts[0].trim();
-                let dep_version = dep_parts
-                    .get(1)
-                    .map(|s| s.trim_start_matches('=').trim())
-                    .unwrap_or("latest");
+                let (dep_name, dep_version) =
+                    Self::split_dependency_record(dep).ok_or_else(|| {
+                        BallError::InvalidConfig(format!(
+                            "failed to insert dep for '{}': dependency '{}' has no name",
+                            pkg.name, dep
+                        ))
+                    })?;
 
                 self.conn.execute(
                     "INSERT INTO package_dependencies (pkg_name, dep_name, dep_version) VALUES (?1, ?2, ?3)",
@@ -1983,7 +2042,68 @@ mod tests {
         let deps = db.get_dependencies("with-deps").unwrap();
         assert_eq!(deps.len(), 2);
         assert_eq!(deps[0].0, "dep1");
+        assert_eq!(deps[0].1, "latest");
         assert_eq!(deps[1].0, "dep2");
+        assert_eq!(deps[1].1, ">=1.0");
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_dep_version_preserves_full_constraint() {
+        let path = test_db_path();
+        let db = init_db(&path);
+
+        let mut pkg = make_pkg("range-pkg", "1.0.0");
+        pkg.dependencies = Some(vec![
+            "plain".to_string(),
+            "exact 1.2.3".to_string(),
+            "caret ^1.2.3".to_string(),
+            "tilde ~1.2.3".to_string(),
+            "at-least >=1.2".to_string(),
+            "at-most <=2.0".to_string(),
+            "newer >1.0".to_string(),
+            "older <2.0".to_string(),
+            "chained >=1.2, <2.0".to_string(),
+            "joined>=3.0".to_string(),
+            "?optional ^1.0".to_string(),
+        ]);
+        db.insert_package(&pkg, "/p", None, None, true).unwrap();
+
+        let deps: std::collections::HashMap<String, String> = db
+            .get_dependencies("range-pkg")
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(deps["plain"], "latest");
+        assert_eq!(deps["exact"], "1.2.3");
+        assert_eq!(deps["caret"], "^1.2.3");
+        assert_eq!(deps["tilde"], "~1.2.3");
+        assert_eq!(deps["at-least"], ">=1.2");
+        assert_eq!(deps["at-most"], "<=2.0");
+        assert_eq!(deps["newer"], ">1.0");
+        assert_eq!(deps["older"], "<2.0");
+        assert_eq!(deps["chained"], ">=1.2, <2.0");
+        assert_eq!(deps["joined"], ">=3.0");
+        assert_eq!(deps["?optional"], "^1.0");
+        assert!(!deps.contains_key(""));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_dependency_without_a_name_is_rejected() {
+        let path = test_db_path();
+        let db = init_db(&path);
+
+        let mut pkg = make_pkg("nameless-dep", "1.0.0");
+        pkg.dependencies = Some(vec![">=1.0, <2.0".to_string()]);
+        assert!(db.insert_package(&pkg, "/p", None, None, true).is_err());
+
+        let deps = db.get_dependencies("nameless-dep").unwrap();
+        assert!(deps.is_empty());
 
         drop(db);
         let _ = std::fs::remove_file(&path);

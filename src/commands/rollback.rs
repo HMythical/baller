@@ -165,8 +165,9 @@ impl Entry {
         );
 
         // The link first: it is what the user runs, and the binary it is put
-        // back to lives in the previous install's tree, which this run never
-        // deletes.
+        // back to lives in the previous install's tree. A run deletes that
+        // tree only in `update`'s final prune, after everything else is
+        // committed, and a prune that fails has deleted nothing of it.
         if self.linked {
             let previous_bin = self
                 .previous

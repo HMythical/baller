@@ -122,7 +122,7 @@ pub enum CommandTypes {
         /// Leave orphaned dependencies installed
         #[arg(long = "no-orphans")]
         no_orphans: bool,
-        /// Drop the roster entry but leave the linked binary in place
+        /// Drop the roster entry but leave the linked binary and its extract directory in place
         #[arg(long = "keep-bin")]
         keep_bin: bool,
     },

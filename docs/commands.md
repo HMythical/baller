@@ -184,27 +184,64 @@ Done default-jdk v2:1.21-76 installed via apt!
 baller eject <package_name> [-f] [--purge] [--no-orphans] [--keep-bin]
 ```
 
-Removes a package's binary symlink, runs hooks, cleans the cache directory,
-deletes its database record, and removes any orphaned dependencies.
+Removes a package's extract directory and binary symlink, runs hooks, deletes
+its database record, and removes any orphaned dependencies.
+
+The extract directory removed is the one recorded on the roster when the
+package was installed (`install_path`), never a path rebuilt from the
+package's name and version. It is removed only when it lives under the cache
+directory (`~/.baller/cache/`); a recorded path outside the cache is left in
+place with a warning (hidden by `-q`/`--json`, whose document still reports
+`"status": "ejected"`), and one that is already gone is skipped.
+
+The order is fixed: extract directory, then link, then database record. The
+directory is first moved aside to a hidden sibling name
+(`.<dir>.removing-<pid>-<n>`) in one atomic rename, then deleted. If it cannot
+be moved aside — the path is not a directory, its parent cannot be written,
+or on Windows a file inside it is open — nothing has been deleted: `eject`
+fails with a non-zero exit before the link or the record is touched, so the
+package stays installed and the eject can be retried. Once moved aside, a
+failure to delete it is only a warning naming the leftover (delete it by
+hand), and the eject completes. Read-only directories inside the tree, which
+archives can carry, are made writable so they do not stop the deletion. On a
+filesystem that cannot rename the directory at all — overlayfs, for a tree
+installed in an earlier Docker image layer — it is deleted in place instead;
+there a failure is still an error, but the tree may be partly deleted.
 
 When ejecting a package, BALLER checks for orphaned dependencies — packages
 installed as transitive dependencies that are no longer required by any other
-installed package. Orphans are automatically removed.
+installed package. Orphans are automatically removed: their extract directory,
+link and database record, in that order (with `--keep-bin`, only the database
+record). A failure removing an orphan, or checking whether it is still needed,
+fails the eject instead of being skipped. That happens after the named package
+itself is already removed, so the eject reports the error and stops: `--purge`
+and the post-eject hook do not run, and orphans removed before the failure are
+not listed (the error document has no `orphans_removed`). Remove the remaining
+orphan with `baller eject <orphan>`. On success, `--json`'s `orphans_removed`
+lists every orphan whose removal steps all succeeded.
 
-The cache directory (`~/.baller/cache/<package>-<version>`) is cleaned after
-the database entry is removed.
+Packages BALLER did not install itself — a system package (`apt`, `dnf`,
+`pacman`) or a `cargo install` — cannot be ejected. `eject` refuses them with a
+`PackageManagerError` before asking for confirmation, and points at the tool
+that owns the files: the native package manager, or `cargo uninstall <crate>`.
+The roster entry is left as it is. A package `build` compiled from a local
+Cargo project is not refused: BALLER linked its binary itself, so `eject`
+removes that link and the roster entry, and leaves the project and its
+`target/` alone. The orphan sweep does not apply this check:
+a system or cargo package recorded as an unneeded dependency still has only
+its roster entry dropped, and the native package stays installed.
 
-The post-eject hook runs once the package is fully removed (link, database
-record, cache directory and, with `--purge`, the archive). If it fails, the
+The post-eject hook runs once the package is fully removed (extract directory,
+link, database record and, with `--purge`, the archive). If it fails, the
 failure is printed as a warning and the eject still succeeds.
 
 **Flags:**
 | Flag | Description |
 |------|-------------|
 | `--force`, `-f` | Eject even when the package is frozen |
-| `--purge` | Also delete the cached download archive, not just the extracted directory |
+| `--purge` | Also delete the cached download archive, not just the extracted directory. With `--keep-bin` the extracted directory stays |
 | `--no-orphans` | Leave orphaned dependencies installed |
-| `--keep-bin` | Drop the roster entry but leave the linked binary in place |
+| `--keep-bin` | Drop the roster entry but leave the linked binary and its extract directory in place, so a kept Unix symlink still resolves (Windows keeps its copied `.exe`). Orphans removed alongside keep their files too; only their roster entries go |
 
 **Example:**
 ```
@@ -432,11 +469,28 @@ not just strict semver. Falls back to string comparison when both versions
 cannot be parsed.
 
 New dependencies introduced by the updated version are automatically installed.
-The old version's extracted cache directory is pruned only once the new version
-is linked and recorded. If anything fails before that — a new dependency, the
-`pre_update` hook, the new download — the new dependencies are rolled back and
-the old version keeps its link, roster entry and files, and `update` stops with
-the error.
+The old version's extract directory — the one recorded on the roster
+(`install_path`), not a path rebuilt from its name and version — is pruned only
+once the new version is linked and recorded. If anything fails before that — a
+new dependency, the `pre_update` hook, the new download — the new dependencies
+are rolled back and the old version keeps its link, roster entry and files, and
+`update` stops with the error.
+
+The prune itself skips what is not safe to delete: an empty recorded path (a
+system or cargo package), a path that is already gone, a path that is the new
+version's own extract directory, and a path outside the cache directory (with
+a warning, hidden by `-q`/`--json`). Like `eject`, it first moves the old
+directory aside in one atomic rename. If that fails (the recorded path is not
+a directory, its parent cannot be written, or on Windows a file inside it is
+open), nothing has been deleted, and that package's update is rolled back —
+the old version's roster entry and link come back, the new version's files and
+new dependencies are purged — and `update` stops there and exits non-zero.
+Packages already updated earlier in the same run keep their new version, and
+the remaining packages are not tried. Once the old directory is moved aside,
+the update is kept even if deleting it fails; a warning names the leftover.
+Where the filesystem cannot rename the directory at all (overlayfs, for a tree
+from an earlier Docker image layer), it is deleted in place, and a failure
+there rolls the update back over a possibly partly deleted old tree.
 
 Both `BALLER_OLD_VERSION` and `BALLER_NEW_VERSION` environment variables are
 available in pre-update and post-update hooks.

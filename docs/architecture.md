@@ -240,7 +240,22 @@ BALLER supports four installation paths, selected automatically based on
   `NoBinaryFound`, removes the extract directory and the cached archive, and
   writes no database row — it never links or records a package it could not
   install. `Downloader::no_binary_error` implements that cleanup once, and
-  `draft`, `build`, `substitute` and `update` all call it. See
+  `draft`, `build`, `substitute` and `update` all call it. The
+  `<name>-<version>` extract directory name is built only in
+  `Downloader::download_and_extract`; everything after that uses the path the
+  roster recorded (`install_path`). Roster-driven tree cleanup — `eject`, its
+  orphan sweep and `update`'s prune — goes through
+  `Downloader::remove_install_path`, which removes a recorded tree only when it
+  resolves (symlinks followed) to a path strictly below the cache, and treats
+  an empty or already-missing path as nothing to do. It first renames the tree
+  to a hidden sibling (`detach`), the one all-or-nothing step, so an `Err`
+  means nothing was deleted; a failure deleting the detached tree is only a
+  warning (`finish_removal`). A filesystem that cannot rename a directory at
+  all (`EXDEV`: overlayfs lower layers) gets the tree deleted in place, where
+  an `Err` may follow a partial deletion. `eject` refuses System rows and Cargo rows with no recorded
+  binary (`cargo install`), since BALLER has no tree or link of theirs to
+  remove; a Cargo-project `build` row, whose link BALLER made, ejects normally.
+  See
   [error-handling.md](error-handling.md#github-source-asset-errors) for how
   the GitHub asset is chosen.
 - **Chocolatey path** (Chocolatey/NuGet): download `.nupkg` archive →
@@ -309,7 +324,9 @@ new to the run is unlinked, taken off the roster and purged from the cache
 root — gets its snapshotted roster row and dependency rows written back and
 its link pointed at its old binary again. `update` prunes the old release's
 extract dir only after the new one is linked and recorded, so that binary is
-always still there to go back to. Rollback is best-effort (a step that cannot
+still there to go back to on any earlier failure. A prune that cannot move
+the old tree aside rolls the committed update back the same way, with nothing
+of the old tree deleted; once it is moved aside the update stands. Rollback is best-effort (a step that cannot
 be undone is logged at `--verbose`) and runs no hooks; what a system package
 manager or `cargo install` did is not undone.
 

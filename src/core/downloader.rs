@@ -301,12 +301,99 @@ impl Downloader {
         Ok(true)
     }
 
-    pub fn remove_extracted(&self, pkg: &Package) -> Result<(), BallError> {
-        let extract_dir = self.cache_dir.join(format!("{}-{}", pkg.name, pkg.version));
-        if extract_dir.exists() {
-            fs::remove_dir_all(&extract_dir).map_err(BallError::FileIoErr)?;
+    /// Remove a known extract directory. Missing is a no-op.
+    ///
+    /// Only ever a directory: a path that is a file fails rather than being
+    /// silently deleted, since an extract tree is always a directory.
+    pub fn remove_extract_dir(&self, dir: &Path) -> Result<(), BallError> {
+        // An archive's own directory modes survive extraction (tar applies
+        // them), so a tree can hold read-only directories that stop
+        // `remove_dir_all` partway — after it has already deleted files. Make
+        // the tree's directories writable and finish the job instead.
+        let removed = match fs::remove_dir_all(dir) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && make_dirs_writable(dir) => {
+                fs::remove_dir_all(dir)
+            }
+            other => other,
+        };
+        match removed {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(BallError::FileIoErr(io::Error::new(
+                e.kind(),
+                format!(
+                    "could not remove extract directory {}: {}",
+                    dir.display(),
+                    e
+                ),
+            ))),
         }
-        Ok(())
+    }
+
+    /// Remove the extract tree a roster row recorded, but only when it lives
+    /// under this downloader's cache. Empty (System/Cargo) and out-of-cache
+    /// paths are left alone; a missing path is a no-op.
+    ///
+    /// This is the one place roster-driven cleanup deletes a tree, so the
+    /// `<name>-<version>` convention is never rebuilt to guess at one (#63).
+    ///
+    /// The tree is first moved aside to a sibling name (see `detach`), the
+    /// one step that happens completely or not at all. An `Err` therefore
+    /// means nothing was deleted, so a caller can fail or roll back with the
+    /// package intact. Once detached, a failure to delete what was moved aside
+    /// is only a warning naming the leftover: the recorded path is already
+    /// gone, and failing then would strand a half-deleted install. The one
+    /// exception is a filesystem that cannot rename the directory at all
+    /// (overlayfs on a lower layer): the tree is deleted in place, as before
+    /// detaching existed, and an `Err` there may follow a partial deletion.
+    pub fn remove_install_path(&self, install_path: &str) -> Result<(), BallError> {
+        if install_path.is_empty() {
+            return Ok(());
+        }
+        let path = Path::new(install_path);
+        // Checked before the cache test: a path that is already gone has
+        // nothing to remove, and canonicalizing it could not succeed anyway.
+        // Only a definite "not there" counts: a path that cannot even be
+        // inspected is an error, not a tree that was already cleaned up.
+        match path.try_exists() {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(e) => {
+                return Err(BallError::FileIoErr(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "could not inspect recorded install path {}: {}",
+                        path.display(),
+                        e
+                    ),
+                )))
+            }
+        }
+        if !self.is_inside_cache(path) {
+            tracing::warn!(
+                "recorded install path {} is outside the cache; leaving it in place",
+                path.display()
+            );
+            return Ok(());
+        }
+        let detached = detach(path, |from, to| fs::rename(from, to))?;
+        finish_removal(path, detached, |dir| self.remove_extract_dir(dir))
+    }
+
+    /// Whether `path`, symlinks resolved, lies strictly below the cache
+    /// directory.
+    ///
+    /// Both sides are canonicalized, so a Windows `\\?\C:\…` form on one side
+    /// still compares against the same form on the other, and `..` or a
+    /// symlinked directory cannot lead out of the cache. The cache directory
+    /// itself is not "inside" it: removing it would take every package's tree
+    /// and every cached archive. A side that cannot be canonicalized fails
+    /// closed — nothing is removed on a path that cannot be verified.
+    fn is_inside_cache(&self, path: &Path) -> bool {
+        match (fs::canonicalize(&self.cache_dir), fs::canonicalize(path)) {
+            (Ok(cache), Ok(target)) => target != cache && target.starts_with(&cache),
+            _ => false,
+        }
     }
 
     /// The error for an extraction that produced no executable, with the cache
@@ -338,7 +425,7 @@ impl Downloader {
     /// rejected archive still in the cache. Cleanup failures are reported at
     /// `--verbose` and never mask the reason the download was rejected.
     pub fn purge_download(&self, pkg: &Package, downloaded: &DownloadedPackage) {
-        if let Err(cleanup_err) = self.remove_extracted(pkg) {
+        if let Err(cleanup_err) = self.remove_extract_dir(&downloaded.extract_dir) {
             tracing::debug!(
                 "{}: could not remove extract dir {}: {}",
                 pkg.name,
@@ -382,7 +469,7 @@ impl Downloader {
             archive: Some(archive_path.to_string_lossy().to_string()),
         };
 
-        if let Err(cleanup_err) = self.remove_extracted(pkg) {
+        if let Err(cleanup_err) = self.remove_extract_dir(extract_dir) {
             tracing::debug!(
                 "{}: could not remove extract dir {}: {}",
                 pkg.name,
@@ -393,6 +480,152 @@ impl Downloader {
 
         err
     }
+}
+
+/// Where `detach` left a tree that is to be deleted.
+#[derive(Debug, PartialEq)]
+enum Detached {
+    /// Moved aside to this hidden sibling; the recorded path is gone.
+    Aside(PathBuf),
+    /// Still at the recorded path: the filesystem cannot rename it.
+    InPlace,
+}
+
+/// Move the directory at `path` aside to a free sibling name with `rename`
+/// (`fs::rename` outside tests).
+///
+/// A rename within one directory is atomic: it either moves the whole tree
+/// or nothing, so until it succeeds nothing has been deleted. It fails —
+/// leaving everything in place — when the path is not a directory (an
+/// extract tree always is, so a file there is never silently removed), when
+/// the directory cannot be written, or on Windows when a file inside is open.
+///
+/// A filesystem that cannot rename a directory at all reports it as crossing
+/// devices (`EXDEV`): overlayfs without `redirect_dir`, Docker's default, does
+/// for every directory from a lower image layer, which it can still delete.
+/// Retrying cannot help there, so the tree is left `InPlace` for the caller to
+/// delete where it is.
+fn detach(
+    path: &Path,
+    rename: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> Result<Detached, BallError> {
+    let fail = |kind: io::ErrorKind, detail: &dyn std::fmt::Display| {
+        BallError::FileIoErr(io::Error::new(
+            kind,
+            format!(
+                "could not remove extract directory {}: {}",
+                path.display(),
+                detail
+            ),
+        ))
+    };
+
+    if !path.is_dir() {
+        return Err(fail(io::ErrorKind::NotADirectory, &"not a directory"));
+    }
+    // Normalized as components, so a trailing `/` or `/.` still names the
+    // directory itself; a path ending in `..` names no single entry to move.
+    let (parent, name) = match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => (parent, name.to_string_lossy()),
+        _ => {
+            return Err(fail(
+                io::ErrorKind::InvalidInput,
+                &"not a plain directory path",
+            ))
+        }
+    };
+
+    let mut attempt = 0u32;
+    loop {
+        let aside = parent.join(format!(
+            ".{}.removing-{}-{}",
+            name,
+            std::process::id(),
+            attempt
+        ));
+        // A leftover from an earlier interrupted removal keeps its name.
+        if fs::symlink_metadata(&aside).is_ok() {
+            attempt += 1;
+            continue;
+        }
+        return match rename(&parent.join(name.as_ref()), &aside) {
+            Ok(()) => Ok(Detached::Aside(aside)),
+            Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
+                tracing::debug!(
+                    "{} cannot be moved aside on this filesystem ({}); deleting it in place",
+                    path.display(),
+                    e
+                );
+                Ok(Detached::InPlace)
+            }
+            Err(e) => Err(fail(e.kind(), &e)),
+        };
+    }
+}
+
+/// Delete what `detach` left of the tree recorded at `path`, with `remove`
+/// (`Downloader::remove_extract_dir` outside tests).
+///
+/// A tree moved aside is deleted on a best-effort basis: the recorded path is
+/// already gone, so a failure is a warning naming the leftover, not an error.
+/// A tree deleted in place keeps its error, since the recorded path is still
+/// there and the caller must not carry on as if it were not.
+fn finish_removal(
+    path: &Path,
+    detached: Detached,
+    remove: impl FnOnce(&Path) -> Result<(), BallError>,
+) -> Result<(), BallError> {
+    match detached {
+        Detached::Aside(aside) => {
+            if let Err(e) = remove(&aside) {
+                tracing::warn!(
+                    "{} was moved aside to {} but could not be fully deleted ({}); delete it by hand",
+                    path.display(),
+                    aside.display(),
+                    e
+                );
+            }
+            Ok(())
+        }
+        Detached::InPlace => remove(path),
+    }
+}
+
+/// Give the owner full access to `dir` and every directory below it, so a
+/// tree extracted with read-only directories can be removed.
+///
+/// Symlinks are never followed, so nothing outside the tree is touched.
+/// Returns whether any permission was changed, i.e. whether a retry can help.
+#[cfg(unix)]
+fn make_dirs_writable(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => meta,
+        _ => return false,
+    };
+    let mut changed = false;
+    let mode = meta.permissions().mode();
+    if mode & 0o700 != 0o700
+        && fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700)).is_ok()
+    {
+        changed = true;
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            // `file_type` does not follow symlinks.
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                changed |= make_dirs_writable(&entry.path());
+            }
+        }
+    }
+    changed
+}
+
+/// Directory permissions do not block deletion on Windows.
+#[cfg(not(unix))]
+fn make_dirs_writable(_dir: &Path) -> bool {
+    false
 }
 
 /// What a binary candidate's first bytes say it is
@@ -744,6 +977,483 @@ mod tests {
 
         assert!(!extract_dir.exists(), "extract dir must be removed");
         assert!(archive.is_file(), "cached archive must survive");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A downloader over `<test dir>/cache`, with the test dir to clean up.
+    fn cache_downloader(tag: &str) -> (PathBuf, PathBuf, Downloader) {
+        let dir = test_dir(tag);
+        let cache = dir.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let downloader = Downloader::new(cache.clone(), HttpClient::new().unwrap());
+        (dir, cache, downloader)
+    }
+
+    /// A directory at `path` holding one marker file.
+    fn tree(path: &Path) -> PathBuf {
+        fs::create_dir_all(path.join("bin")).unwrap();
+        write_file(&path.join("bin"), "tool", b"marker");
+        path.to_path_buf()
+    }
+
+    #[test]
+    fn test_remove_extract_dir_removes_an_existing_tree() {
+        let (dir, cache, downloader) = cache_downloader("rm_tree");
+        let target = tree(&cache.join("tool-1.0.0"));
+
+        downloader.remove_extract_dir(&target).unwrap();
+
+        assert!(!target.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_remove_extract_dir_of_a_missing_dir_is_a_no_op() {
+        let (dir, cache, downloader) = cache_downloader("rm_missing");
+
+        downloader
+            .remove_extract_dir(&cache.join("never-extracted"))
+            .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_remove_extract_dir_refuses_a_file() {
+        let (dir, cache, downloader) = cache_downloader("rm_file");
+        let file = write_file(&cache, "not-a-dir", b"keep me");
+
+        let err = downloader.remove_extract_dir(&file).unwrap_err();
+
+        match err {
+            BallError::FileIoErr(e) => {
+                assert!(e.to_string().contains("could not remove extract directory"))
+            }
+            other => panic!("expected FileIoErr, got {:?}", other),
+        }
+        assert!(file.is_file(), "a file must not be silently removed");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_remove_install_path_removes_a_tree_under_the_cache() {
+        let (dir, cache, downloader) = cache_downloader("install_under");
+        // Not the `<name>-<version>` convention: the recorded path is used as is.
+        let recorded = tree(&cache.join("custom-tree"));
+        let conventional = tree(&cache.join("tool-1.0.0"));
+
+        downloader
+            .remove_install_path(&recorded.to_string_lossy())
+            .unwrap();
+
+        assert!(!recorded.exists());
+        assert!(conventional.exists(), "only the recorded tree is removed");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_remove_install_path_leaves_a_tree_outside_the_cache() {
+        let (dir, _cache, downloader) = cache_downloader("install_outside");
+        // A sibling of the cache, not inside it.
+        let outside = tree(&dir.join("elsewhere"));
+
+        downloader
+            .remove_install_path(&outside.to_string_lossy())
+            .unwrap();
+
+        assert!(outside.join("bin").join("tool").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_remove_install_path_does_not_match_a_cache_name_prefix() {
+        let (dir, _cache, downloader) = cache_downloader("install_prefix");
+        // `<dir>/cache-other` shares the cache's name as a string prefix but
+        // is not under it: the check is by path component, not by string.
+        let lookalike = tree(&dir.join("cache-other"));
+
+        downloader
+            .remove_install_path(&lookalike.to_string_lossy())
+            .unwrap();
+
+        assert!(lookalike.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_remove_install_path_of_an_empty_path_does_nothing() {
+        let (dir, cache, downloader) = cache_downloader("install_empty");
+        let conventional = tree(&cache.join("tool-1.0.0"));
+
+        downloader.remove_install_path("").unwrap();
+
+        assert!(conventional.exists());
+        assert!(cache.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_remove_install_path_of_a_missing_path_under_the_cache_is_a_no_op() {
+        let (dir, cache, downloader) = cache_downloader("install_missing");
+
+        downloader
+            .remove_install_path(&cache.join("gone").to_string_lossy())
+            .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_remove_install_path_fails_on_a_file_under_the_cache() {
+        let (dir, cache, downloader) = cache_downloader("install_file");
+        let file = write_file(&cache, "not-a-dir", b"keep me");
+
+        assert!(downloader
+            .remove_install_path(&file.to_string_lossy())
+            .is_err());
+        assert!(file.is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Every entry of `dir` whose name marks a tree moved aside for removal.
+    fn leftovers(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.contains(".removing-"))
+            .collect()
+    }
+
+    #[test]
+    fn test_remove_install_path_leaves_nothing_aside_after_success() {
+        let (dir, cache, downloader) = cache_downloader("install_no_leftover");
+        let recorded = tree(&cache.join("custom-tree"));
+
+        downloader
+            .remove_install_path(&recorded.to_string_lossy())
+            .unwrap();
+
+        assert!(!recorded.exists());
+        assert!(leftovers(&cache).is_empty(), "{:?}", leftovers(&cache));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_remove_install_path_steps_around_an_old_leftover() {
+        let (dir, cache, downloader) = cache_downloader("install_old_leftover");
+        let recorded = tree(&cache.join("tool-1.0.0"));
+        // An earlier run of this same process id was interrupted mid-delete.
+        let stale = tree(&cache.join(format!(".tool-1.0.0.removing-{}-0", std::process::id())));
+
+        downloader
+            .remove_install_path(&recorded.to_string_lossy())
+            .unwrap();
+
+        assert!(!recorded.exists());
+        assert!(stale.exists(), "someone else's leftover is not touched");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_remove_install_path_that_cannot_detach_deletes_nothing() {
+        let (dir, cache, downloader) = cache_downloader("install_no_detach");
+        let parent = cache.join("nest");
+        let recorded = tree(&parent.join("tool-1.0.0"));
+
+        // Make the move aside fail: a read-only parent on Unix, an open file
+        // inside the tree on Windows.
+        #[cfg(unix)]
+        let guard = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
+            // Root ignores directory permissions; there is nothing to test.
+            let probe = parent.join("probe");
+            let privileged = fs::create_dir(&probe).is_ok();
+            let _ = fs::remove_dir(&probe);
+            privileged
+        };
+        #[cfg(windows)]
+        let guard = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let hold = |file: &Path| {
+                fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(file)
+                    .unwrap()
+            };
+            // Windows refuses to rename a directory with a file open inside
+            // it; Wine does not, and then there is nothing to test.
+            let probe = tree(&cache.join("probe"));
+            let probe_held = hold(&probe.join("bin").join("tool"));
+            let unblocked = fs::rename(&probe, cache.join("probe-moved")).is_ok();
+            drop(probe_held);
+            (unblocked, hold(&recorded.join("bin").join("tool")))
+        };
+
+        let result = downloader.remove_install_path(&recorded.to_string_lossy());
+
+        #[cfg(unix)]
+        let privileged = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+            guard
+        };
+        #[cfg(windows)]
+        let privileged = {
+            let (privileged, held) = guard;
+            drop(held);
+            privileged
+        };
+
+        if !privileged {
+            assert!(
+                matches!(result, Err(BallError::FileIoErr(_))),
+                "{:?}",
+                result
+            );
+            assert!(
+                recorded.join("bin").join("tool").is_file(),
+                "nothing may be deleted when the tree cannot be moved aside"
+            );
+            assert!(leftovers(&parent).is_empty());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A remover that deletes nothing and reports `kind`, recording the path
+    /// it was handed.
+    fn failing_remover(
+        kind: io::ErrorKind,
+        seen: &std::cell::RefCell<Option<PathBuf>>,
+    ) -> impl FnOnce(&Path) -> Result<(), BallError> + '_ {
+        move |dir: &Path| {
+            *seen.borrow_mut() = Some(dir.to_path_buf());
+            Err(BallError::FileIoErr(io::Error::new(kind, "injected")))
+        }
+    }
+
+    #[test]
+    fn test_detach_moves_the_tree_aside() {
+        let dir = test_dir("detach_aside");
+        let recorded = tree(&dir.join("tool-1.0.0"));
+
+        let detached = detach(&recorded, |from, to| fs::rename(from, to)).unwrap();
+
+        let Detached::Aside(aside) = detached else {
+            panic!("{:?}", detached)
+        };
+        assert!(!recorded.exists());
+        assert!(aside.join("bin").join("tool").is_file());
+        assert_eq!(aside.parent(), recorded.parent());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_detach_on_a_filesystem_that_cannot_rename_leaves_the_tree_in_place() {
+        let dir = test_dir("detach_exdev");
+        let recorded = tree(&dir.join("tool-1.0.0"));
+
+        // What overlayfs reports for a directory from a lower layer.
+        let detached = detach(&recorded, |_, _| {
+            Err(io::Error::from(io::ErrorKind::CrossesDevices))
+        })
+        .unwrap();
+
+        assert_eq!(detached, Detached::InPlace);
+        assert!(recorded.join("bin").join("tool").is_file());
+        assert!(leftovers(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_detach_failure_other_than_crossing_devices_is_an_error() {
+        let dir = test_dir("detach_denied");
+        let recorded = tree(&dir.join("tool-1.0.0"));
+
+        let result = detach(&recorded, |_, _| {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        });
+
+        match result {
+            Err(BallError::FileIoErr(e)) => {
+                assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+                assert!(e.to_string().contains("could not remove extract directory"));
+            }
+            other => panic!("{:?}", other),
+        }
+        assert!(recorded.join("bin").join("tool").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_finish_removal_of_a_detached_tree_only_warns_when_deletion_fails() {
+        let dir = test_dir("finish_aside_fails");
+        let recorded = dir.join("tool-1.0.0");
+        let aside = tree(&dir.join(".tool-1.0.0.removing-1-0"));
+        let seen = std::cell::RefCell::new(None);
+
+        let result = finish_removal(
+            &recorded,
+            Detached::Aside(aside.clone()),
+            failing_remover(io::ErrorKind::PermissionDenied, &seen),
+        );
+
+        assert!(result.is_ok(), "{:?}", result);
+        assert_eq!(seen.borrow().as_deref(), Some(aside.as_path()));
+        assert!(aside.exists(), "the leftover stays for the user to delete");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_finish_removal_in_place_keeps_the_deletion_error() {
+        let dir = test_dir("finish_in_place_fails");
+        let recorded = tree(&dir.join("tool-1.0.0"));
+        let seen = std::cell::RefCell::new(None);
+
+        let result = finish_removal(
+            &recorded,
+            Detached::InPlace,
+            failing_remover(io::ErrorKind::PermissionDenied, &seen),
+        );
+
+        assert!(
+            matches!(result, Err(BallError::FileIoErr(_))),
+            "{:?}",
+            result
+        );
+        assert_eq!(seen.borrow().as_deref(), Some(recorded.as_path()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_finish_removal_in_place_deletes_the_recorded_tree() {
+        let (dir, cache, downloader) = cache_downloader("finish_in_place");
+        let recorded = tree(&cache.join("tool-1.0.0"));
+
+        finish_removal(&recorded, Detached::InPlace, |path| {
+            downloader.remove_extract_dir(path)
+        })
+        .unwrap();
+
+        assert!(!recorded.exists());
+        assert!(leftovers(&cache).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_remove_install_path_never_removes_the_cache_itself() {
+        let (dir, cache, downloader) = cache_downloader("install_cache_root");
+        let package = tree(&cache.join("tool-1.0.0"));
+        let archive = write_file(&cache, "archive.tar.gz", b"archive");
+
+        // The cache root, spelled three ways: none of them is a package tree.
+        for spelling in [
+            cache.clone(),
+            cache.join("."),
+            cache.join("tool-1.0.0").join(".."),
+        ] {
+            downloader
+                .remove_install_path(&spelling.to_string_lossy())
+                .unwrap();
+            assert!(package.exists(), "{} wiped the cache", spelling.display());
+            assert!(archive.is_file(), "{} wiped the cache", spelling.display());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_remove_install_path_does_not_escape_the_cache_through_dot_dot() {
+        let (dir, cache, downloader) = cache_downloader("install_dotdot");
+        let outside = tree(&dir.join("elsewhere"));
+        fs::create_dir_all(cache.join("tool-1.0.0")).unwrap();
+        // Starts with the cache as written, resolves outside it.
+        let sneaky = cache
+            .join("tool-1.0.0")
+            .join("..")
+            .join("..")
+            .join("elsewhere");
+
+        downloader
+            .remove_install_path(&sneaky.to_string_lossy())
+            .unwrap();
+
+        assert!(outside.join("bin").join("tool").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_remove_extract_dir_clears_read_only_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, cache, downloader) = cache_downloader("rm_readonly");
+        // What extracting an archive with 0555 directories leaves behind.
+        let target = tree(&cache.join("tool-1.0.0"));
+        let docs = target.join("share").join("doc");
+        fs::create_dir_all(&docs).unwrap();
+        write_file(&docs, "README", b"docs");
+        fs::set_permissions(&docs, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(target.join("share"), fs::Permissions::from_mode(0o555)).unwrap();
+
+        downloader.remove_extract_dir(&target).unwrap();
+
+        assert!(!target.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_remove_install_path_reports_a_path_it_cannot_inspect() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, cache, downloader) = cache_downloader("install_uninspectable");
+        let locked = cache.join("locked");
+        let inner = tree(&locked.join("tool-1.0.0"));
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        // Privileged runs (root in a container) can still look inside, so
+        // there is nothing to report there.
+        let privileged = fs::read_dir(&locked).is_ok();
+        let result = downloader.remove_install_path(&inner.to_string_lossy());
+
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        if !privileged {
+            assert!(
+                matches!(result, Err(BallError::FileIoErr(_))),
+                "an uninspectable path must not read as already removed: {:?}",
+                result
+            );
+            assert!(inner.join("bin").join("tool").is_file());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_remove_install_path_resolves_symlinks_before_the_cache_check() {
+        let (dir, cache, downloader) = cache_downloader("install_symlink");
+        // A link inside the cache pointing out of it must not let a delete
+        // escape the cache. A recorded path *through* the link is the case
+        // canonicalization exists for: compared as written it starts with the
+        // cache, and `remove_dir_all` would follow the linked directory.
+        let outside = tree(&dir.join("elsewhere"));
+        let link = cache.join("escape");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        downloader
+            .remove_install_path(&link.join("bin").to_string_lossy())
+            .unwrap();
+        assert!(outside.join("bin").join("tool").is_file());
+
+        // The link itself resolves outside the cache too, so it is kept.
+        downloader
+            .remove_install_path(&link.to_string_lossy())
+            .unwrap();
+        assert!(
+            fs::symlink_metadata(&link).is_ok(),
+            "the link is left alone"
+        );
+        assert!(outside.join("bin").join("tool").is_file());
         let _ = fs::remove_dir_all(&dir);
     }
 }

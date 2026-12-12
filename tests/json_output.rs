@@ -87,6 +87,37 @@ impl Sandbox {
         )
         .unwrap();
     }
+
+    /// Put a non-native row on the roster, the way an archive install records one.
+    ///
+    /// `eject` refuses cargo and system rows, so cases that need an eject to
+    /// go through seed a `github` row here instead of using `seed_package`.
+    fn seed_installed(
+        &self,
+        name: &str,
+        version: &str,
+        source: &str,
+        source_detail: &str,
+        install_path: &Path,
+        user_installed: bool,
+    ) {
+        assert!(self.run(&["--json", "roster"]).status.success());
+        let db = rusqlite::Connection::open(self.dir.join("db").join("baller.db")).unwrap();
+        db.execute(
+            "INSERT INTO installed_packages
+                (name, version, source, source_detail, install_path, bin_path, user_installed)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
+            rusqlite::params![
+                name,
+                version,
+                source,
+                source_detail,
+                install_path.to_string_lossy(),
+                user_installed,
+            ],
+        )
+        .unwrap();
+    }
 }
 
 impl Sandbox {
@@ -352,7 +383,14 @@ fn test_json_after_an_injected_command_belongs_to_it() {
 #[test]
 fn test_json_eject_without_yes_asks_for_it_instead_of_prompting() {
     let sandbox = Sandbox::new("eject_confirm");
-    sandbox.seed_package("some-pkg", "1.0.0");
+    sandbox.seed_installed(
+        "some-pkg",
+        "1.0.0",
+        "github",
+        "owner/repo",
+        &sandbox.dir.join("missing"),
+        true,
+    );
 
     let value = error_document(&sandbox.run(&["--json", "eject", "some-pkg"]));
     assert_eq!(value["command"], "eject");
@@ -363,6 +401,25 @@ fn test_json_eject_without_yes_asks_for_it_instead_of_prompting() {
     assert!(!message.contains("[y/N]"));
 
     // Nothing was ejected.
+    let roster = document(&sandbox.run(&["--json", "roster"]));
+    assert_eq!(roster["count"], 1);
+}
+
+#[test]
+fn test_json_eject_of_a_system_package_is_refused_as_a_document() {
+    let sandbox = Sandbox::new("eject_system");
+    sandbox.seed_installed("sys-pkg", "1.0.0", "system", "apt", Path::new(""), true);
+
+    // Refused before the prompt, so `--yes` is not needed to see it.
+    let value = error_document(&sandbox.run(&["--json", "eject", "sys-pkg"]));
+    assert_eq!(value["command"], "eject");
+    assert_eq!(value["code"], "PackageManagerError");
+    assert!(value["error"]
+        .as_str()
+        .unwrap()
+        .contains("native package manager"));
+
+    // The row is untouched.
     let roster = document(&sandbox.run(&["--json", "roster"]));
     assert_eq!(roster["count"], 1);
 }
@@ -489,8 +546,9 @@ fn test_roster_search_notice_is_progress_on_stderr() {
 #[test]
 fn test_json_hook_output_goes_to_stderr() {
     let sandbox = Sandbox::new("hook_output");
-    sandbox.seed_package("a-pkg", "1.0.0");
-    sandbox.seed_package("b-pkg", "1.0.0");
+    let missing = sandbox.dir.join("missing");
+    sandbox.seed_installed("a-pkg", "1.0.0", "github", "owner/repo", &missing, true);
+    sandbox.seed_installed("b-pkg", "1.0.0", "github", "owner/repo", &missing, true);
     sandbox.write_hook("a-pkg", "pre_eject");
     sandbox.write_hook("b-pkg", "pre_eject");
 

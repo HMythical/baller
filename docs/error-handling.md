@@ -251,7 +251,36 @@ Per command:
 | `draft` | The package is not linked and not recorded. Packages installed earlier in the same run stay installed |
 | `build` | Nothing is linked (neither the platform default nor `--install-dir`) and no row is written, so the manifest can be fixed and rebuilt |
 | `substitute` | Fails **before** the old package is ejected, so the roster keeps the working package rather than losing it for an unusable replacement |
-| `update` | The upgrade aborts. `update` prunes the old extract directory before unpacking the new archive, so the previously linked binary is gone — re-run `draft --force` (or `update` once upstream ships a usable asset) to restore it |
+| `update` | The upgrade aborts and is rolled back. `update` prunes the old extract directory only **after** the new release is linked and recorded, so the old version keeps its link, roster entry and files and is still runnable |
+
+Removing a package's own tree follows the same rule: a cleanup that fails is
+an error, never silently skipped, and the package keeps its roster entry, link
+and files. The recorded directory is first moved aside to a hidden sibling
+(`.<dir>.removing-<pid>-<n>`) in one atomic rename, and only then deleted, so
+"cannot be removed" below means the rename failed and nothing was deleted.
+The exception is a filesystem that cannot rename a directory at all:
+overlayfs without `redirect_dir` (Docker's default) refuses it for every
+directory from a lower image layer with `EXDEV`, though it can delete one.
+There the tree is deleted in place, as before; a failure is still the error
+below, but the tree may already be partly deleted.
+
+| Command | When the recorded extract directory cannot be removed |
+|---------|-------------------------------------------------------|
+| `eject` | The tree is removed **first**, so a failure exits non-zero before the link or the roster row is touched: the package stays installed, intact, and the eject can be retried |
+| `eject` (orphan sweep) | Orphans are swept **after** the named package is fully removed. An orphan whose tree, link or row cannot be removed (or whose dependents cannot be checked) stops the eject with an error: that orphan keeps its row, the named package stays ejected, `--purge` and the post-eject hook are skipped, and orphans removed earlier in the sweep are not reported. Re-running `eject <package>` finds nothing (`PackageNotFound`); remove the orphan with `eject <orphan>` |
+| `update` | The old release's tree is pruned after the new one is committed. A failure to move it aside rolls that package's update back (old row and link restored, new tree and new dependencies purged) and exits non-zero; the old version is untouched and runnable. `update` stops there: packages it already updated keep their new version |
+
+Both commands remove only the tree the roster recorded (`install_path`), and
+only when it lives under the cache directory: an empty path (system and cargo
+packages), a path that is already gone, and — for `update` — the new release's
+own tree are skipped, and a path outside the cache is left in place with a
+warning (hidden by `-q`/`--json`). The cache directory itself never counts as
+"under the cache", and a path that cannot be resolved is left alone. Once a
+tree has been moved aside, deleting it can still fail partway (for example on
+files owned by another user); that is a warning naming the leftover, and the
+command completes, because the recorded path is already gone and nothing links
+into what is left. Read-only directories, which archives can carry and which
+used to stop a deletion halfway, are made writable first.
 
 ## Referee Errors
 
@@ -315,6 +344,16 @@ Destructive operations require user confirmation unless `--yes` / `-y` is provid
 - **`substitute`** — installs the replacement and removes the old package
 - **`inject`** — adds a command that runs an arbitrary binary (three prompts)
 
+`eject` refuses a package BALLER did not install — a system package or a
+`cargo install` (a cargo row with no recorded binary) — with
+`PackageManagerError` before it prompts, since there is nothing of BALLER's to
+remove. A package `build` compiled from a local Cargo project is ejected
+normally: BALLER made its link. The message names the tool to use instead (the
+native package manager, or `cargo uninstall <crate>`), and the roster entry is
+kept. The orphan sweep is not covered by this check: an unneeded system or
+cargo dependency still has its roster entry dropped while the native package
+stays installed.
+
 The prompt is written to stderr, so stdout only ever carries command output.
 With stdin redirected the prompt cannot be answered and the command fails with
 `PipeRedirected`; under `--json` nothing is prompted at all and the command
@@ -330,8 +369,11 @@ orphaned if:
 1. It was not explicitly installed by the user (`user_installed = false`)
 2. No other installed package lists it as a dependency
 
-Orphaned packages are removed with a warning message. Their symlinks and
-database entries are cleaned up.
+Orphaned packages are removed with a warning message: their recorded extract
+directory, symlink and database entry, in that order (with `--keep-bin`, only
+the database entry). A database error while checking whether a package is
+still needed, or a failure removing any of the three, fails the eject instead
+of being swallowed, and the orphan is not reported as removed.
 
 ## Hook Error Handling
 

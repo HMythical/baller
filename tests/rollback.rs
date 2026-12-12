@@ -217,6 +217,19 @@ impl Sandbox {
         .ok()
     }
 
+    /// Point `name`'s recorded tree at `path`, as a row written by an older
+    /// baller or another command might, without touching anything on disk.
+    fn set_install_path(&self, name: &str, path: &std::path::Path) {
+        let db = rusqlite::Connection::open(self.dir.join("db").join("baller.db")).unwrap();
+        let changed = db
+            .execute(
+                "UPDATE installed_packages SET install_path = ?1 WHERE name = ?2",
+                rusqlite::params![path.to_string_lossy(), name],
+            )
+            .unwrap();
+        assert_eq!(changed, 1, "{} is not on the roster", name);
+    }
+
     fn roster(&self) -> Vec<String> {
         let db = rusqlite::Connection::open(self.dir.join("db").join("baller.db")).unwrap();
         let mut stmt = db
@@ -485,4 +498,122 @@ fn test_a_successful_draft_reports_what_it_installed() {
     assert_eq!(doc["installed"], json!(["liba", "app"]));
     sandbox.assert_installed("liba", "1.0.0");
     sandbox.assert_installed("app", "1.0.0");
+}
+
+#[test]
+fn test_a_successful_update_prunes_the_recorded_tree_not_the_convention() {
+    let registry = Registry::start();
+    registry.publish("tool", "1.0.0", &[], false);
+    let sandbox = Sandbox::new("update_recorded", &registry);
+    sandbox.succeeds(&["draft", "tool"]);
+
+    // The roster records an unconventional tree; the conventional one is
+    // what the old code rebuilt from name and version and deleted instead.
+    let recorded = sandbox.dir.join("cache").join("custom-old");
+    std::fs::create_dir_all(&recorded).unwrap();
+    std::fs::write(recorded.join("tool"), "recorded").unwrap();
+    sandbox.set_install_path("tool", &recorded);
+
+    registry.publish("tool", "2.0.0", &[], false);
+    sandbox.succeeds(&["update", "tool"]);
+
+    sandbox.assert_installed("tool", "2.0.0");
+    assert!(!recorded.exists(), "the recorded old tree must be pruned");
+    assert!(
+        sandbox.extract_dir("tool", "1.0.0").exists(),
+        "a tree the roster did not record must be left alone"
+    );
+    assert!(sandbox.extract_dir("tool", "2.0.0").exists());
+}
+
+#[test]
+fn test_an_update_whose_old_tree_cannot_be_pruned_is_rolled_back() {
+    let registry = Registry::start();
+    registry.publish("tool", "1.0.0", &[], false);
+    let sandbox = Sandbox::new("update_prune_fail", &registry);
+    sandbox.succeeds(&["draft", "tool"]);
+
+    // A file where the recorded tree should be: pruning it fails for real on
+    // both Unix and Windows. The row's binary still lives in the untouched
+    // conventional tree, so the restored link is valid.
+    let not_a_dir = sandbox.dir.join("cache").join("not-a-dir");
+    std::fs::write(&not_a_dir, "not a directory").unwrap();
+    sandbox.set_install_path("tool", &not_a_dir);
+
+    registry.publish("libnew", "1.0.0", &[], false);
+    registry.publish("tool", "2.0.0", &["libnew"], false);
+    let err = sandbox.fails(&["update", "tool"]);
+
+    assert!(err.contains("could not prune"), "stderr:\n{}", err);
+    assert_reports_rollback(&err, &["libnew", "tool"]);
+    sandbox.assert_installed("tool", "1.0.0");
+    sandbox.assert_gone("libnew", "1.0.0");
+    assert!(
+        !sandbox.extract_dir("tool", "2.0.0").exists(),
+        "the new release's tree must be purged"
+    );
+    assert!(not_a_dir.is_file());
+    assert_eq!(sandbox.roster(), vec!["tool"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_an_update_prunes_an_old_tree_with_read_only_directories() {
+    use std::os::unix::fs::PermissionsExt;
+    let registry = Registry::start();
+    registry.publish("tool", "1.0.0", &[], false);
+    let sandbox = Sandbox::new("update_readonly", &registry);
+    sandbox.succeeds(&["draft", "tool"]);
+
+    // What extracting an archive with 0555 directories leaves behind: tar
+    // applies the archive's own modes.
+    let docs = sandbox
+        .extract_dir("tool", "1.0.0")
+        .join("share")
+        .join("doc");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("README"), "docs").unwrap();
+    for dir in [docs.clone(), docs.parent().unwrap().to_path_buf()] {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    }
+
+    registry.publish("tool", "2.0.0", &[], false);
+    sandbox.succeeds(&["update", "tool"]);
+
+    sandbox.assert_installed("tool", "2.0.0");
+    assert!(!sandbox.extract_dir("tool", "1.0.0").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_an_update_whose_old_tree_cannot_be_moved_aside_deletes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let registry = Registry::start();
+    registry.publish("tool", "1.0.0", &[], false);
+    let sandbox = Sandbox::new("update_no_detach", &registry);
+    sandbox.succeeds(&["draft", "tool"]);
+
+    // The recorded tree sits in a directory that cannot be written, so it
+    // cannot be moved aside — and so nothing of it may be deleted.
+    let nest = sandbox.dir.join("cache").join("nest");
+    let recorded = nest.join("custom-old");
+    std::fs::create_dir_all(&recorded).unwrap();
+    std::fs::write(recorded.join("tool"), "recorded").unwrap();
+    sandbox.set_install_path("tool", &recorded);
+    std::fs::set_permissions(&nest, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let privileged = std::fs::create_dir(nest.join("probe")).is_ok();
+    let _ = std::fs::remove_dir(nest.join("probe"));
+
+    registry.publish("tool", "2.0.0", &[], false);
+    let out = sandbox.run(&["update", "tool"]);
+    std::fs::set_permissions(&nest, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if privileged {
+        return; // root ignores directory permissions
+    }
+
+    assert!(!out.status.success(), "the update must fail");
+    assert_reports_rollback(&stderr(&out), &["tool"]);
+    sandbox.assert_installed("tool", "1.0.0");
+    assert!(recorded.join("tool").is_file(), "nothing may be deleted");
+    assert!(!sandbox.extract_dir("tool", "2.0.0").exists());
 }

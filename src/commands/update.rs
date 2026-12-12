@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use colored::Colorize;
 use serde_json::json;
 
@@ -6,6 +8,7 @@ use crate::commands::rollback::Session;
 use crate::context::AppContext;
 use crate::core::db::InstalledPackage;
 use crate::core::dep_solver::{get_installed_map, parse_version_flexible, resolve_deps};
+use crate::core::downloader::DownloadedPackage;
 use crate::core::hooks::{run_hook, HookType};
 use crate::core::package::{Package, PackageSource};
 use crate::core::registry::{ensure_installable, RegistrySource};
@@ -151,24 +154,35 @@ pub fn execute_update(ctx: &AppContext, opts: &UpdateOptions) -> Result<(), Ball
                 // between unwinds the new dependencies and puts the old
                 // release's link and roster row back (#59).
                 let mut session = Session::default();
-                if let Err(e) = install_update(ctx, pkg, &remote_pkg, &missing_deps, &mut session) {
-                    session.rollback(ctx);
-                    return Err(e);
-                }
+                let new_downloaded =
+                    match install_update(ctx, pkg, &remote_pkg, &missing_deps, &mut session) {
+                        Ok(downloaded) => downloaded,
+                        Err(e) => {
+                            session.rollback(ctx);
+                            return Err(e);
+                        }
+                    };
 
                 // Only now, with the new release linked and recorded, is the
                 // old extract directory pruned: a failed upgrade must not also
-                // cost the user the version they already had working.
-                let old_extract_dir = ctx
-                    .config
-                    .cache_dir
-                    .join(format!("{}-{}", pkg.name, pkg.version));
-                tracing::debug!(
-                    "{}: pruning stale extract dir {}",
-                    pkg.name,
-                    old_extract_dir.display()
-                );
-                let _ = std::fs::remove_dir_all(&old_extract_dir);
+                // cost the user the version they already had working. The
+                // tree pruned is the one the roster recorded, never one
+                // rebuilt from name and version (#63). A real removal failure
+                // unwinds the whole update, so the user keeps the working old
+                // version instead of a half-cleaned new one.
+                if let Some(old_path) = prune_target(&pkg.install_path, &new_downloaded.extract_dir)
+                {
+                    tracing::debug!("{}: pruning recorded extract dir {}", pkg.name, old_path);
+                    if let Err(e) = ctx.downloader.remove_install_path(old_path) {
+                        tracing::warn!(
+                            "{}: could not prune {}; rolling the update back",
+                            pkg.name,
+                            old_path
+                        );
+                        session.rollback(ctx);
+                        return Err(e);
+                    }
+                }
 
                 // U4: Post-update hook receives both old and new versions
                 let post_env = [
@@ -244,7 +258,9 @@ pub fn execute_update(ctx: &AppContext, opts: &UpdateOptions) -> Result<(), Ball
 /// noting every step in `session`.
 ///
 /// The old release's extract directory is left alone: the caller prunes it
-/// once this returns `Ok`. Returns at the first failure without undoing
+/// once this returns `Ok`, and compares it against the returned
+/// [`DownloadedPackage`] — the new release's tree — so a reinstall over its
+/// own tree is never pruned. Returns at the first failure without undoing
 /// anything; the caller rolls the session back.
 fn install_update(
     ctx: &AppContext,
@@ -252,7 +268,7 @@ fn install_update(
     remote_pkg: &Package,
     missing_deps: &[&Package],
     session: &mut Session,
-) -> Result<(), BallError> {
+) -> Result<DownloadedPackage, BallError> {
     let quiet = ctx.flags.is_quiet();
 
     // Install any missing dependencies first
@@ -361,7 +377,19 @@ fn install_update(
     )?;
     session.recorded();
 
-    Ok(())
+    Ok(downloaded)
+}
+
+/// The old tree to remove, or `None` when there is nothing safe to remove.
+///
+/// Empty is a System/Cargo row or a legacy row; the same path as the new
+/// release is a reinstall that just extracted over its own tree.
+fn prune_target<'a>(install_path: &'a str, new_extract: &Path) -> Option<&'a str> {
+    if install_path.is_empty() || Path::new(install_path) == new_extract {
+        None
+    } else {
+        Some(install_path)
+    }
 }
 
 /// Everything installed, or just the packages named on the command line
@@ -456,5 +484,41 @@ mod tests {
     fn test_unparseable_versions_compare_as_strings() {
         assert!(is_newer_release("nightly", "nightly-2", false));
         assert!(!is_newer_release("nightly", "nightly", false));
+    }
+
+    /// An absolute-looking path on either host, built from components.
+    fn cache_path(parts: &[&str]) -> std::path::PathBuf {
+        let mut path = std::env::temp_dir().join("cache");
+        for part in parts {
+            path.push(part);
+        }
+        path
+    }
+
+    #[test]
+    fn test_prune_target_skips_an_empty_install_path() {
+        let new = cache_path(&["tool-2.0.0"]);
+        assert_eq!(prune_target("", &new), None);
+    }
+
+    #[test]
+    fn test_prune_target_skips_the_new_release_tree() {
+        let new = cache_path(&["tool-2.0.0"]);
+        let same = new.to_string_lossy().to_string();
+        assert_eq!(prune_target(&same, &new), None);
+    }
+
+    #[test]
+    fn test_prune_target_skips_the_new_tree_with_a_trailing_separator() {
+        let new = cache_path(&["tool-2.0.0"]);
+        let trailing = format!("{}{}", new.display(), std::path::MAIN_SEPARATOR);
+        assert_eq!(prune_target(&trailing, &new), None);
+    }
+
+    #[test]
+    fn test_prune_target_returns_a_different_recorded_tree() {
+        let new = cache_path(&["tool-2.0.0"]);
+        let old = cache_path(&["custom-old"]).to_string_lossy().to_string();
+        assert_eq!(prune_target(&old, &new), Some(old.as_str()));
     }
 }

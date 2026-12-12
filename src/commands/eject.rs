@@ -3,6 +3,7 @@ use serde_json::json;
 
 use crate::context::AppContext;
 use crate::core::hooks::{run_hook, HookType};
+use crate::core::package::PackageSource;
 use crate::error::error::BallError;
 use crate::platform::common::PlatformManager;
 use crate::utils::fs::confirm;
@@ -21,6 +22,51 @@ pub struct EjectOptions {
     pub keep_bin: bool,
 }
 
+/// Why a package BALLER did not install cannot be ejected, if it is one.
+///
+/// A System row, and a Cargo row with no recorded binary (`cargo install`
+/// run by `draft` or a manifest `build`), have no BALLER-managed tree or link
+/// to remove — the native tool owns the files — so dropping only the roster
+/// row would report an eject that never happened (eject half of #57).
+///
+/// A Cargo row *with* a binary is a local Cargo project that `build`
+/// compiled and then linked itself. That link is BALLER's to remove, and
+/// `cargo uninstall` could not remove it, so it ejects like any other row;
+/// the project and its `target/` are the user's and are left alone.
+fn native_source_refusal(
+    name: &str,
+    source: &PackageSource,
+    bin_path: Option<&str>,
+) -> Option<BallError> {
+    let linked_by_baller = bin_path.is_some_and(|bin| !bin.is_empty());
+    match source {
+        PackageSource::System { manager } => {
+            let manager = if manager.is_empty() {
+                "the native package manager"
+            } else {
+                manager.as_str()
+            };
+            Some(BallError::PackageManagerError(format!(
+                "'{}' was installed outside baller by {} — remove it with the native package manager",
+                name, manager
+            )))
+        }
+        PackageSource::Cargo { .. } if linked_by_baller => None,
+        PackageSource::Cargo { crate_name } => {
+            let crate_name = if crate_name.is_empty() {
+                name
+            } else {
+                crate_name.as_str()
+            };
+            Some(BallError::PackageManagerError(format!(
+                "'{}' was installed outside baller by cargo — run 'cargo uninstall {}'",
+                name, crate_name
+            )))
+        }
+        _ => None,
+    }
+}
+
 pub fn execute_eject(
     ctx: &AppContext,
     package_name: &str,
@@ -31,6 +77,16 @@ pub fn execute_eject(
     }
 
     let installed = ctx.db.get_package(package_name)?;
+
+    // Refused before the prompt: there is no point confirming an eject that
+    // cannot happen.
+    if let Some(err) = native_source_refusal(
+        &installed.name,
+        &installed.to_package().source,
+        installed.bin_path.as_deref(),
+    ) {
+        return Err(err);
+    }
 
     // E4: Confirmation prompt (unless --yes/-y)
     if !ctx.flags.yes
@@ -54,13 +110,20 @@ pub fn execute_eject(
         &[],
     )?;
 
+    // Tree, then link, then row: a tree that cannot be removed fails the
+    // eject while the row and link still exist, so it can be retried. The
+    // tree is the one the roster recorded, never a `<name>-<version>` path
+    // rebuilt from it (#63). `--keep-bin` keeps the tree too, so the kept
+    // link still resolves — the same outcome as Windows' kept copy.
     if opts.keep_bin {
         tracing::info!(
-            "{} leaving the linked binary for {} in place",
+            "{} leaving the linked binary and extract directory for {} in place",
             "Keeping".yellow(),
             installed.name.cyan()
         );
     } else {
+        ctx.downloader
+            .remove_install_path(&installed.install_path)?;
         ActiveManager::remove_symlink(&installed.name)?;
     }
 
@@ -73,27 +136,24 @@ pub fn execute_eject(
         for other_pkg in &all_pkgs {
             // Check if this package was auto-installed (not user_installed) and is a dependency of no other package
             if !other_pkg.user_installed && *other_pkg.name != installed.name {
-                let depended_on = ctx.db.is_depended_on(&other_pkg.name).unwrap_or(false);
-                if !depended_on {
-                    tracing::info!("Removing unused dependency {}...", other_pkg.name.cyan(),);
-                    // Remove symlink if it exists
-                    if !opts.keep_bin {
-                        let _ = ActiveManager::remove_symlink(&other_pkg.name);
-                    }
-                    // Remove from DB
-                    let _ = ctx.db.remove_package(&other_pkg.name);
-                    orphans.push(other_pkg.name.clone());
+                // A DB failure while checking is not "not depended on" (#62).
+                if ctx.db.is_depended_on(&other_pkg.name)? {
+                    continue;
                 }
+                tracing::info!("Removing unused dependency {}...", other_pkg.name.cyan());
+                // Same order and same `--keep-bin` meaning as the package
+                // itself: tree, then link, then row.
+                if !opts.keep_bin {
+                    ctx.downloader
+                        .remove_install_path(&other_pkg.install_path)?;
+                    ActiveManager::remove_symlink(&other_pkg.name)?;
+                }
+                ctx.db.remove_package(&other_pkg.name)?;
+                // Only a real, fully successful removal is reported.
+                orphans.push(other_pkg.name.clone());
             }
         }
     }
-
-    // E2: Clean extracted cache directory
-    let extract_dir = ctx
-        .config
-        .cache_dir
-        .join(format!("{}-{}", installed.name, installed.version));
-    let _ = std::fs::remove_dir_all(&extract_dir);
 
     let mut purged = false;
     if opts.purge {
@@ -160,5 +220,92 @@ mod tests {
         assert!(!opts.purge);
         assert!(!opts.no_orphans);
         assert!(!opts.keep_bin);
+    }
+
+    fn refusal_message(source: PackageSource) -> Option<String> {
+        native_source_refusal("tool", &source, None).map(|err| match err {
+            BallError::PackageManagerError(msg) => msg,
+            other => panic!("expected PackageManagerError, got {:?}", other),
+        })
+    }
+
+    #[test]
+    fn test_system_packages_are_refused_with_their_manager() {
+        let msg = refusal_message(PackageSource::System {
+            manager: "apt".to_string(),
+        })
+        .expect("a system package must be refused");
+        assert!(msg.contains("'tool'"), "{}", msg);
+        assert!(msg.contains("by apt"), "{}", msg);
+        assert!(msg.contains("native package manager"), "{}", msg);
+    }
+
+    #[test]
+    fn test_cargo_packages_are_refused_with_cargo_uninstall() {
+        let msg = refusal_message(PackageSource::Cargo {
+            crate_name: "tool-crate".to_string(),
+        })
+        .expect("a cargo package must be refused");
+        assert!(msg.contains("cargo uninstall tool-crate"), "{}", msg);
+    }
+
+    #[test]
+    fn test_refusals_fall_back_when_the_detail_is_empty() {
+        let msg = refusal_message(PackageSource::System {
+            manager: String::new(),
+        })
+        .unwrap();
+        assert!(msg.contains("by the native package manager"), "{}", msg);
+
+        let msg = refusal_message(PackageSource::Cargo {
+            crate_name: String::new(),
+        })
+        .unwrap();
+        assert!(msg.contains("cargo uninstall tool'"), "{}", msg);
+    }
+
+    #[test]
+    fn test_packages_baller_installed_are_not_refused() {
+        let sources = [
+            PackageSource::GitHub {
+                owner: "owner".to_string(),
+                repo: "repo".to_string(),
+            },
+            PackageSource::BallerRegistry {
+                url: "https://registry.example".to_string(),
+            },
+            PackageSource::Chocolatey {
+                feed_url: "https://feed.example".to_string(),
+            },
+            PackageSource::default(),
+        ];
+        for source in sources {
+            assert!(
+                native_source_refusal("tool", &source, None).is_none(),
+                "{:?} must not be refused",
+                source
+            );
+        }
+    }
+
+    #[test]
+    fn test_a_cargo_project_baller_linked_is_not_refused() {
+        // `build <cargo project>` records the compiled binary and links it.
+        let source = PackageSource::Cargo {
+            crate_name: "tool".to_string(),
+        };
+        assert!(
+            native_source_refusal("tool", &source, Some("/proj/target/release/tool")).is_none()
+        );
+        // An empty recorded binary is no binary.
+        assert!(native_source_refusal("tool", &source, Some("")).is_some());
+    }
+
+    #[test]
+    fn test_a_system_package_is_refused_even_with_a_recorded_binary() {
+        let source = PackageSource::System {
+            manager: "apt".to_string(),
+        };
+        assert!(native_source_refusal("tool", &source, Some("/usr/bin/tool")).is_some());
     }
 }

@@ -22,8 +22,10 @@ function print_help() {
     echo "  test     Run tests and linting"
     echo "  clean    Clean build artifacts"
     echo "  dist     Create distribution packages"
-    echo "  install  Install binary to system"
-    echo "  uninstall Remove binary from system"
+    echo "  install  Install the stripped release binary to /usr/local/bin and"
+    echo "           ~/.local/bin (under sudo or doas: the invoking user's, owned"
+    echo "           by them)"
+    echo "  uninstall Remove baller from those two directories"
     echo "  help     Show this help"
     echo ""
 }
@@ -34,6 +36,113 @@ function print_help() {
 # wipes that project's target/ and reports success. Always run from the repo.
 function run_cargo() {
     (cd "$BALLER_SRC_DIR" && cargo "$@")
+}
+
+# Where cargo writes its output: CARGO_TARGET_DIR when set — relative to the
+# repository, because run_cargo runs cargo there — else the repository's
+# target/.
+function cargo_target_dir() {
+    local target_dir="${CARGO_TARGET_DIR:-target}"
+    case "$target_dir" in
+        /*) ;;
+        *) target_dir="$BALLER_SRC_DIR/$target_dir" ;;
+    esac
+    echo "$target_dir"
+}
+
+# The binary `cargo build --release` writes for BALLER_TARGET.
+function release_binary_path() {
+    echo "$(cargo_target_dir)/${BALLER_TARGET:+$BALLER_TARGET/}release/baller"
+}
+
+# Write a stripped copy of $1 to $2. Every binary these scripts ship goes
+# through here: cargo's own output keeps its symbol table and is about a
+# fifth larger.
+function strip_binary() {
+    if command -v strip >/dev/null 2>&1; then
+        strip -o "$2" "$1"
+    else
+        echo "Warning: strip not found, copying without stripping" >&2
+        cp "$1" "$2"
+    fi
+}
+
+# Run "$@" as the invoking user (BALLER_INSTALL_OWNER, BALLER_INSTALL_INVOKER)
+# instead of root. Root must not create or write anything inside a user's
+# home itself: the user can replace any directory there with a symlink between
+# root's checks and root's writes, and turn a root mkdir, chown or install into
+# one on a directory of their choosing. Run as the user, the kernel applies
+# the user's permissions, so a swapped path can only make the install fail.
+# setpriv and runuser come with util-linux; busybox has only su (its own
+# setpriv applet cannot change user), so each is tried once before use.
+INVOKER_RUNNER=""
+function as_invoker() {
+    local uid="${BALLER_INSTALL_OWNER%:*}" gid="${BALLER_INSTALL_OWNER#*:}"
+    if [ -z "$INVOKER_RUNNER" ]; then
+        if setpriv --reuid="$uid" --regid="$gid" --init-groups -- true >/dev/null 2>&1; then
+            INVOKER_RUNNER=setpriv
+        elif runuser -u "$BALLER_INSTALL_INVOKER" -- true >/dev/null 2>&1; then
+            INVOKER_RUNNER=runuser
+        else
+            INVOKER_RUNNER=su
+        fi
+    fi
+    case "$INVOKER_RUNNER" in
+        setpriv) setpriv --reuid="$uid" --regid="$gid" --init-groups -- "$@" ;;
+        runuser) runuser -u "$BALLER_INSTALL_INVOKER" -- "$@" ;;
+        *) su -s /bin/sh -c '"$@"' -- "$BALLER_INSTALL_INVOKER" sh "$@" ;;
+    esac
+}
+
+# Put $2 at $1/baller, creating $1 first. A shell script rather than a
+# function, so as_invoker can run it as another user. `install` replaces the
+# destination instead of writing into it, so a running `baller` (ETXTBSY for
+# cp) or a symlink to a file is replaced, not followed; but given a directory,
+# or a symlink to one, it writes a file inside it, so those are dealt with
+# first. Errors are left on stderr.
+INSTALL_ONE='
+dir="$1" staged="$2" dest="$1/baller"
+mkdir -p -- "$dir" || exit 1
+if [ -L "$dest" ]; then
+    rm -f -- "$dest" || exit 1
+elif [ -d "$dest" ]; then
+    echo "install: $dest is a directory, not replacing it" >&2
+    exit 1
+fi
+install -m 0755 -- "$staged" "$dest"
+'
+
+# Whether $1 is one of the directories to create and fill as the invoking user.
+function is_owned_install_dir() {
+    local owned
+    for owned in "${BALLER_OWNED_INSTALL_DIRS[@]}"; do
+        [ "$owned" = "$1" ] && return 0
+    done
+    return 1
+}
+
+# Whether directory $1, or its deepest existing parent when it does not exist
+# yet, is writable: `install` replaces the binary through its directory, so
+# this decides whether a failed install there needs more privilege or is
+# something sudo would not fix. `[ -w ]` asks the kernel, so the answer does
+# not depend on the locale of an error message. (As root it is always true:
+# a failure under sudo is never "needs elevated privileges".)
+function deepest_existing_writable() {
+    local path="$1"
+    while [ ! -e "$path" ] && [ "$path" != "/" ] && [ "$path" != "." ]; do
+        path="$(dirname -- "$path")"
+    done
+    [ -w "$path" ]
+}
+
+# The command that elevated this run, for messages that tell the user how to
+# run it again.
+function elevating_command() {
+    if [ -n "${SUDO_USER:-}" ]; then
+        echo "sudo"
+    else
+        echo "doas"
+    fi
 }
 
 function run_build() {
@@ -60,11 +169,8 @@ function run_clean() {
     # and cargo stops at the first file inside one with a bare "Permission
     # denied (os error 13)", after removing an arbitrary part of the tree.
     # Look before deleting anything, and say how to get the files back.
-    local target_dir="${CARGO_TARGET_DIR:-target}"
-    case "$target_dir" in
-        /*) ;;
-        *) target_dir="$BALLER_SRC_DIR/$target_dir" ;;
-    esac
+    local target_dir
+    target_dir="$(cargo_target_dir)"
 
     local blocked
     blocked="$(find "$target_dir" -type d ! -writable ! -empty -print -quit 2>/dev/null)" || true
@@ -91,24 +197,12 @@ function run_release() {
         CARGO_FLAGS+=("--target" "$BALLER_TARGET")
     fi
     run_build
-    
-    local binary_name="baller"
-    local binary_path="$BALLER_SRC_DIR/target/${BALLER_TARGET}/${BALLER_PROFILE}/$binary_name"
-    
-    if [ "$BALLER_PROFILE" = "release" ]; then
-        local output_binary="$BALLER_OUTPUT_DIR/$binary_name"
-        mkdir -p "$BALLER_OUTPUT_DIR"
-        
-        if command -v strip >/dev/null 2>&1; then
-            echo "Stripping binary..."
-            strip "$binary_path" -o "$output_binary"
-        else
-            echo "Warning: strip not found, copying without stripping"
-            cp "$binary_path" "$output_binary"
-        fi
-        
-        echo "Release binary at: $output_binary"
-    fi
+
+    local output_binary="$BALLER_OUTPUT_DIR/baller"
+    mkdir -p "$BALLER_OUTPUT_DIR"
+    echo "Stripping binary..."
+    strip_binary "$(release_binary_path)" "$output_binary"
+    echo "Release binary at: $output_binary"
 }
 
 function run_dist() {
@@ -146,7 +240,8 @@ function run_dist() {
         *)
             echo "Creating .tar.gz archive..."
             mkdir -p "$BALLER_OUTPUT_DIR"
-            tar -czf "$BALLER_OUTPUT_DIR/baller.tar.gz" -C "$BALLER_SRC_DIR/target/$BALLER_TARGET/$BALLER_PROFILE" baller
+            # The stripped copy run_release just wrote, not cargo's output.
+            tar -czf "$BALLER_OUTPUT_DIR/baller.tar.gz" -C "$BALLER_OUTPUT_DIR" baller
             echo "Archive at: $BALLER_OUTPUT_DIR/baller.tar.gz"
             ;;
     esac
@@ -154,9 +249,33 @@ function run_dist() {
 
 function run_install() {
     local binary_name="baller"
-    local release_binary="$BALLER_SRC_DIR/target/$BALLER_TARGET/release/$binary_name"
+    local release_binary
+    release_binary="$(release_binary_path)"
+
+    if [ -n "$BALLER_INSTALL_WARNING" ]; then
+        echo "Warning: $BALLER_INSTALL_WARNING" >&2
+    fi
 
     if [ ! -f "$release_binary" ]; then
+        # Building here would build as root: root-owned files in target/ that
+        # the user's next build and `clean` cannot touch, under a PATH that
+        # usually has no cargo. Ask for the build to be run as the user, and
+        # name the directory that was searched — sudo drops CARGO_TARGET_DIR.
+        # This holds whenever sudo or doas named a user, found or not.
+        if [ -n "$BALLER_INSTALL_INVOKER" ]; then
+            local elevate
+            elevate="$(elevating_command)"
+            echo "Error: no release binary at $release_binary" >&2
+            echo "Build it first without $elevate: $SCRIPT_DIR/build.sh release" >&2
+            if [ -z "${CARGO_TARGET_DIR:-}" ]; then
+                if [ "$elevate" = "sudo" ]; then
+                    echo "If you built with CARGO_TARGET_DIR, pass it through: sudo CARGO_TARGET_DIR=<dir> $SCRIPT_DIR/install.sh" >&2
+                else
+                    echo "If you built with CARGO_TARGET_DIR, pass it through: doas env CARGO_TARGET_DIR=<dir> $SCRIPT_DIR/install.sh" >&2
+                fi
+            fi
+            return 1
+        fi
         echo "Binary not found. Running release build first..."
         run_release
     fi
@@ -166,20 +285,62 @@ function run_install() {
         return 1
     fi
 
-    # A failure per directory is a privilege problem, not a build problem: the
-    # system directory needs root, the user directory never does. So install to
-    # whichever ones we can and name the ones we could not, rather than letting
-    # one unwritable directory abandon the rest and leave no `baller` at all.
+    # Name the binary and its age: under sudo the in-repo target/ may hold an
+    # old build while the fresh one sits in a CARGO_TARGET_DIR sudo dropped.
+    local built
+    built="$(date -r "$release_binary" '+%Y-%m-%d %H:%M:%S %Z')" || built="unknown"
+    echo "Installing $release_binary (built $built)"
+
+    # Strip into a scratch file rather than dist/, so an install under sudo
+    # writes nothing into the checkout, and always from cargo's current output,
+    # so a dist/ copy left by an older `release` is never what gets installed.
+    local staged
+    staged="$(mktemp)"
+    # Expanded now: `staged` is local, and gone by the time the EXIT trap runs.
+    trap "rm -f -- '$staged'" EXIT
+    strip_binary "$release_binary" "$staged"
+    # mktemp makes it 0600; the invoking user installs their copy from it.
+    chmod 0644 "$staged"
+
+    # A failure per directory is usually a privilege problem, not a build
+    # problem: the system directory needs root, the user directory never does.
+    # So install to whichever ones we can and name the ones we could not, rather
+    # than letting one unwritable directory abandon the rest and leave no
+    # `baller` at all — blaming privilege only where it is in fact missing.
     local installed=0
     local skipped=""
+    local failed=""
+    local done_dirs=()
 
     for install_dir in "${BALLER_INSTALL_DIRS[@]}"; do
         local install_binary="$install_dir/$binary_name"
+        local ok=1 same=""
 
-        if mkdir -p "$install_dir" 2>/dev/null && cp "$release_binary" "$install_binary" 2>/dev/null; then
-            chmod +x "$install_binary" 2>/dev/null || true
+        # A user directory that is a symlink to the system one (or the other
+        # way round) is one directory under two names; installing twice would
+        # only rewrite the same file.
+        for done_dir in "${done_dirs[@]}"; do
+            if [ "$install_dir" -ef "$done_dir" ]; then
+                same="$done_dir"
+            fi
+        done
+        if [ -n "$same" ]; then
+            echo "Skipped $install_binary: $install_dir is $same"
+            continue
+        fi
+
+        if is_owned_install_dir "$install_dir"; then
+            as_invoker sh -c "$INSTALL_ONE" sh "$install_dir" "$staged" || ok=0
+        else
+            sh -c "$INSTALL_ONE" sh "$install_dir" "$staged" || ok=0
+        fi
+
+        if [ "$ok" -eq 1 ]; then
             installed=$((installed + 1))
+            done_dirs+=("$install_dir")
             echo "Installed $install_binary"
+        elif deepest_existing_writable "$install_dir"; then
+            failed="$failed $install_dir"
         else
             skipped="$skipped $install_dir"
         fi
@@ -192,13 +353,20 @@ function run_install() {
         ldconfig 2>/dev/null || true
     fi
 
-    if [ -n "$skipped" ]; then
+    if [ -n "$failed$skipped" ]; then
         echo ""
+    fi
+    if [ -n "$failed" ]; then
+        echo "Failed (see the error above):$failed" >&2
+    fi
+    if [ -n "$skipped" ]; then
         echo "Skipped (needs elevated privileges):$skipped" >&2
-        if [ "$installed" -eq 0 ]; then
-            echo "Error: nothing was installed" >&2
-            return 1
-        fi
+    fi
+    if [ "$installed" -eq 0 ]; then
+        echo "Error: nothing was installed" >&2
+        return 1
+    fi
+    if [ -n "$skipped" ]; then
         echo "Re-run with sudo to install to the system directory as well." >&2
     fi
 }
@@ -207,11 +375,20 @@ function run_uninstall() {
     local binary_name="baller"
     local removed=0
 
+    if [ -n "$BALLER_INSTALL_WARNING" ]; then
+        echo "Warning: $BALLER_INSTALL_WARNING" >&2
+    fi
+
     for install_dir in "${BALLER_INSTALL_DIRS[@]}"; do
         local install_binary="$install_dir/$binary_name"
 
         if [ -f "$install_binary" ]; then
-            if rm -f "$install_binary" 2>/dev/null; then
+            # In the invoker's home, as the invoker, for the reason in as_invoker.
+            local remove=(rm -f -- "$install_binary")
+            if is_owned_install_dir "$install_dir"; then
+                remove=(as_invoker "${remove[@]}")
+            fi
+            if "${remove[@]}" 2>/dev/null; then
                 removed=$((removed + 1))
                 echo "Removed $install_binary"
             else
@@ -222,6 +399,18 @@ function run_uninstall() {
 
     if command -v ldconfig >/dev/null 2>&1; then
         ldconfig 2>/dev/null || true
+    fi
+
+    # An install under sudo used to put the per-user copy in root's home.
+    # Nothing in this run made that file, so name it rather than delete it.
+    if [ "$BALLER_INSTALL_FOR_USER" = 1 ]; then
+        local root_home root_copy
+        root_home="$(getent passwd root 2>/dev/null | cut -d: -f6)" || root_home=""
+        root_copy="${root_home:-/root}/.local/bin/$binary_name"
+        if [ -f "$root_copy" ]; then
+            echo "Note: $root_copy is root's own copy, left by an earlier $(elevating_command) install." >&2
+            echo "It is not removed; delete it once with: $(elevating_command) rm $root_copy" >&2
+        fi
     fi
 
     if [ "$removed" -eq 0 ]; then

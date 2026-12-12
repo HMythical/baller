@@ -18,5 +18,58 @@ jobs:
         with:
           toolchain: stable
 
+      - name: Test the build scripts
+        run: bash build/linux/tests/test_build_scripts.sh
+
+      # GitHub's runners have passwordless sudo, so this is the one place the
+      # install runs as root for a real invoking user. A small unstripped ELF
+      # stands in for the release build.
+      - name: Install and uninstall under sudo
+        run: |
+          set -euo pipefail
+          target="$(mktemp -d)"
+          bin="$target/x86_64-unknown-linux-gnu/release/baller"
+          mkdir -p "$(dirname "$bin")"
+          printf 'int main(void) { return 0; }\n' > "$target/fake.c"
+          cc -g -o "$bin" "$target/fake.c"
+
+          # Without the binary, sudo install refuses to build as root and says
+          # how to build it; nothing is compiled into the checkout.
+          if sudo ./build/linux/install.sh 2> "$target/err"; then
+            echo "sudo install succeeded without a binary"; exit 1
+          fi
+          grep -q '^Error: no release binary at ' "$target/err"
+          grep -q 'sudo CARGO_TARGET_DIR=<dir>' "$target/err"
+          test ! -e target
+
+          sudo CARGO_TARGET_DIR="$target" ./build/linux/install.sh
+
+          test "$(stat -c %U /usr/local/bin/baller)" = root
+          for path in ~/.local ~/.local/bin ~/.local/bin/baller; do
+            test "$(stat -c %U "$path")" = "$(id -un)" || { echo "$path is not owned by $(id -un)"; exit 1; }
+          done
+          for path in /usr/local/bin/baller ~/.local/bin/baller; do
+            file -b "$path" | grep -q ', stripped' || { echo "$path is not stripped"; exit 1; }
+          done
+          sudo test ! -e /root/.local/bin/baller
+
+          sudo ./build/linux/uninstall.sh
+          test ! -e /usr/local/bin/baller
+          test ! -e ~/.local/bin/baller
+
+          # The per-user copy is written as the user, so a directory in their
+          # home that links into a root-owned one gets nothing, and nothing
+          # there changes owner.
+          sudo mkdir /opt/ci-root-owned
+          ln -s /opt/ci-root-owned ~/ci-linked-bin
+          sudo CARGO_TARGET_DIR="$target" BALLER_USER_INSTALL_DIR="$HOME/ci-linked-bin" \
+            ./build/linux/install.sh 2> "$target/err"
+          grep -q "Failed (see the error above): $HOME/ci-linked-bin" "$target/err"
+          test -z "$(sudo ls -A /opt/ci-root-owned)"
+          test "$(stat -c %U /opt/ci-root-owned)" = root
+          sudo ./build/linux/uninstall.sh
+          sudo rmdir /opt/ci-root-owned
+          rm ~/ci-linked-bin
+
       - name: Run build test (test command)
         run: ./build/linux/build.sh test

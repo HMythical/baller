@@ -20,15 +20,25 @@ A cross-platform package manager for Linux & Windows — like Chocolatey, but wi
 git clone https://github.com/HMythical/baller.git
 cd baller
 
-# Build a release binary
+# Build a release binary (as yourself, not with sudo)
 ./build/linux/build.sh release
 
-# Install to /usr/local/bin
+# Install to /usr/local/bin and your ~/.local/bin
 sudo ./build/linux/build.sh install
 
 # Uninstall
 sudo ./build/linux/build.sh uninstall
 ```
+
+`install` copies a stripped binary to `/usr/local/bin` and to `~/.local/bin`.
+Under `sudo` (or `doas`) the `~/.local/bin` copy goes into the home of the user
+who ran `sudo`, owned by that user, and `install` never builds — build first
+without `sudo`. Without `sudo`, `install` writes only your `~/.local/bin` copy.
+Settings for the scripts go after `sudo`, which drops them otherwise:
+`sudo CARGO_TARGET_DIR=<dir> ./build/linux/install.sh`. If an earlier `sudo`
+install left `/root/.local/bin/baller` behind, remove it once with
+`sudo rm /root/.local/bin/baller`. Details, overrides and repairs are in
+[CONTRIBUTING.md](CONTRIBUTING.md#development-setup).
 
 #### Windows (PowerShell)
 
@@ -110,11 +120,15 @@ for one command, and `[referee]` in `baller.conf` sets the thresholds. See
 
 ```bash
 ./build/linux/build.sh dev      # Debug build
-./build/linux/build.sh release  # Release build (stripped)
+./build/linux/build.sh release  # Release build (stripped copy in build/linux/dist/)
 ./build/linux/build.sh test     # Run tests + clippy + fmt check
-./build/linux/build.sh dist     # Create .tar.gz archive
+./build/linux/build.sh dist     # Create .tar.gz archive of the stripped binary
 ./build/linux/build.sh clean    # Clean artifacts
 ```
+
+`release`, `dist` and `install` read cargo's output from `CARGO_TARGET_DIR` when
+it is set (a relative path is taken from the repository root), and everything
+they ship is stripped.
 
 ### Windows (PowerShell)
 

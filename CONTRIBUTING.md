@@ -83,7 +83,7 @@ cargo --version
 
 ```bash
 ./build/linux/build.sh dev      # Debug build
-./build/linux/build.sh release  # Release build (stripped)
+./build/linux/build.sh release  # Release build (stripped copy in build/linux/dist/)
 ./build/linux/build.sh test     # Tests + clippy + fmt check
 ./build/linux/build.sh clean    # Clean artifacts
 ./build/linux/build.sh install  # Install to /usr/local/bin and ~/.local/bin
@@ -106,18 +106,73 @@ per-machine directory needs elevation, so a plain `./build.sh install` writes th
 per-user copy, reports which directory it could not write, and still leaves a
 working `baller` on `PATH`; re-run under `sudo` (or from an elevated PowerShell)
 to get both. If neither can be written the command fails rather than claiming
-success. `BALLER_INSTALL_DIR` overrides the pair and installs to that one
-location instead; `BALLER_SYSTEM_INSTALL_DIR` and `BALLER_USER_INSTALL_DIR`
-override one side each. `uninstall` removes from every directory it would have
-installed to.
+success; a directory is reported as needing elevated privileges only when it
+(or its deepest existing parent) is in fact not writable, and any other failure
+prints the tool's own error. `BALLER_INSTALL_DIR` overrides the pair and
+installs to that one location instead; `BALLER_SYSTEM_INSTALL_DIR` and
+`BALLER_USER_INSTALL_DIR` override one side each. `uninstall` removes from
+every directory it would have installed to. `install` copies a stripped binary
+(the symbol table removed, as in `release` and `dist`) with `install -m 0755`,
+which replaces a running `baller` or a symlink at the destination instead of
+writing through it; a directory there is left alone with an error. A user
+directory that is the system directory under another name (a symlink) is
+installed once.
+
+**`sudo` and `doas` on Linux.** Run as root on behalf of another user —
+`sudo ./build/linux/install.sh`, `sudo -E …`, or `doas …` — the per-user copy
+goes into the home of the user who ran `sudo` (`SUDO_USER`, else `DOAS_USER`;
+the home is read from the passwd database). That copy is written with the
+user's own credentials (`setpriv`, else `runuser`, else `su`), so every
+directory created for it and the binary are theirs and their next plain install
+can still replace it — and root never writes inside their home itself, where
+the user could redirect it with a symlink. `uninstall` removes that copy as the
+user too. An override directory inside that user's home is handled the same
+way; one anywhere else, and the system directory, stay root's. If the user
+cannot be looked up, the per-user copy is skipped with a warning and the system
+directory is still installed. A root shell opened through `sudo` (`sudo -i`, `sudo -s`,
+`sudo su`) keeps `SUDO_USER` and therefore also installs for the invoking user;
+only a real root login, `su -` or `sudo su -` installs for root itself
+(`/root/.local/bin`). `sudo -u bob` installs as bob, into bob's home. Under
+`sudo` or `doas`, `install` never builds: with no release binary it stops with
+`Error: no release binary at <path>` and asks you to run
+`./build/linux/build.sh release` without `sudo` first, since a build as root
+would leave root-owned files in `target/`. Every install prints the binary it
+installs and when it was built.
+
+`sudo` resets the environment, so settings made before it never reach the
+script: write `sudo CARGO_TARGET_DIR=<dir> ./build/linux/install.sh` (the
+same for `BALLER_*`), not `CARGO_TARGET_DIR=<dir> sudo …`; with `doas`, use
+`doas env CARGO_TARGET_DIR=<dir> ./build/linux/install.sh`. Two leftovers from
+earlier versions of the scripts need a one-time repair. An earlier
+`sudo install` put a copy in root's own `/root/.local/bin`; `sudo uninstall`
+points it out but does not delete it — remove it once with
+`sudo rm /root/.local/bin/baller`. An earlier `sudo -E install` left
+`~/.local`, `~/.local/bin` and the binary owned by root, so a plain install
+fails to replace it, and a `sudo` install now reports that directory as
+`Failed` (it runs as you there); take them back with
+`sudo chown -R "$USER:" ~/.local`.
+
+On Windows the scripts are unchanged: an install from a PowerShell elevated
+with *another* account's credentials (over-the-shoulder UAC) runs as that
+account, so the per-user copy goes into its `%LOCALAPPDATA%`, not yours.
 
 **Where the scripts run cargo.** Both scripts run every cargo command from the
 repository root, so they behave the same whatever directory you call them from,
-and stop with a non-zero exit as soon as cargo fails. On Linux, `clean` checks
-`target/` first: a build run as root (`sudo`, or a container with the repo
+and stop with a non-zero exit as soon as cargo fails. On Linux, `release`,
+`dist`, `install` and `clean` all honour `CARGO_TARGET_DIR`; a relative value
+is taken from the repository root, where cargo runs. `clean` checks the target
+directory first: a build run as root (`sudo`, or a container with the repo
 mounted) leaves directories you cannot delete, and rather than failing halfway
 with `Permission denied (os error 13)`, `clean` deletes nothing and prints the
 `sudo chown` that gives them back.
+
+**Testing the build scripts.** Changes to `build/linux/*.sh` are covered by a
+plain-bash test that needs no root and touches neither your `target/` nor a
+real install directory (CI runs it, plus a real `sudo` install):
+
+```bash
+bash build/linux/tests/test_build_scripts.sh
+```
 
 You can also use `cargo` directly. See [`docs/contributing.md`](docs/contributing.md) for the full project layout, configuration file format, and dependency list.
 

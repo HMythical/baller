@@ -1,4 +1,4 @@
-# B.A.L.L.E.R.
+# B.A.L.L.E.R
 
 <p align="center">
   <img src="assets/baller-logo.png" alt="B.A.L.L.E.R. Logo" />

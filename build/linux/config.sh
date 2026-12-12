@@ -77,7 +77,7 @@ function resolve_install_dirs() {
     # fan out to the others.
     if [ -n "${BALLER_INSTALL_DIR:-}" ]; then
         BALLER_INSTALL_DIRS=("$BALLER_INSTALL_DIR")
-        if [ -n "$invoker_home" ] && path_is_inside "$BALLER_INSTALL_DIR" "$invoker_home"; then
+        if [ -n "$invoker_home" ] && is_in_home "$BALLER_INSTALL_DIR" "$invoker_home"; then
             BALLER_OWNED_INSTALL_DIRS=("$BALLER_INSTALL_DIR")
         elif [ -n "$lost_invoker" ]; then
             BALLER_INSTALL_WARNING="$lost_invoker; $BALLER_INSTALL_DIR is left owned by root"
@@ -110,14 +110,51 @@ function resolve_install_dirs() {
     # override inside their home — and root's anywhere else. Installing there
     # as the invoker also covers a user directory that is a symlink into a
     # system one: the invoker cannot write it, so root's file stays root's.
-    if [ -n "$user_dir" ] && [ -n "$invoker_home" ] && path_is_inside "$user_dir" "$invoker_home"; then
+    if [ -n "$user_dir" ] && [ -n "$invoker_home" ] && is_in_home "$user_dir" "$invoker_home"; then
         BALLER_OWNED_INSTALL_DIRS=("$user_dir")
     fi
 }
 
-# Whether path $1 is directory $2 or lies below it, judged on the text: the
-# directory does not exist yet, so it cannot be resolved. A relative path, or
-# one with a "." or ".." component (`~/../bob/bin`), is never inside.
+# Whether directory $1 is in home $2 as written or once resolved (see
+# resolved_path). Either is enough, since both hand the path to the user:
+# as written, a directory in the home that links elsewhere is still theirs to
+# redirect, so root must not write through it; resolved, `/home/alice/bin`
+# where /home links to /var/home, a relative path or one with `.` in it are
+# the same place as the home.
+function is_in_home() {
+    path_is_inside "$1" "$2" || path_is_inside "$(resolved_path "$1")" "$(resolved_path "$2")"
+}
+
+# $1 made absolute (against the working directory), with the part that
+# already exists resolved — symlinks, `.` and `..` — and the part that does
+# not yet exist appended as written.
+function resolved_path() {
+    local path="$1" rest="" base
+    case "$path" in
+        /*) ;;
+        *) path="$PWD/$path" ;;
+    esac
+    while [ "$path" != "/" ] && [ "${path%/}" != "$path" ]; do
+        path="${path%/}"
+    done
+    while [ ! -d "$path" ]; do
+        rest="/${path##*/}$rest"
+        path="${path%/*}"
+        [ -n "$path" ] || path="/"
+    done
+    base="$(cd -P -- "$path" 2>/dev/null && pwd -P)" || base="$path"
+    if [ -z "$rest" ]; then
+        printf '%s\n' "$base"
+    elif [ "$base" = "/" ]; then
+        printf '%s\n' "$rest"
+    else
+        printf '%s%s\n' "$base" "$rest"
+    fi
+}
+
+# Whether path $1 is directory $2 or lies below it, judged on the text. A
+# relative path, or one with a "." or ".." component (`~/../bob/bin`) — left
+# only where the path does not exist yet — is never inside.
 function path_is_inside() {
     local path="$1" dir="$2"
     case "$path" in

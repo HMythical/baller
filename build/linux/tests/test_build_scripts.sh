@@ -4,7 +4,9 @@
 #   bash build/linux/tests/test_build_scripts.sh
 #
 # Needs no root, no real users and no network, and touches neither this
-# checkout's target/ nor a real install directory. resolve_install_dirs
+# checkout's target/ nor a real install directory. Its stubs run from a
+# scratch directory under TMPDIR, which must allow execution (set TMPDIR
+# elsewhere if /tmp is mounted noexec). resolve_install_dirs
 # (config.sh) takes the effective uid and the invoking user as arguments, and
 # a stub `getent` first on PATH plays the passwd database. The script cases
 # run a copy of the scripts in a scratch repository whose `cargo` is a stub
@@ -23,6 +25,13 @@ function cleanup() {
     rm -rf -- "$WORK"
 }
 trap cleanup EXIT
+
+printf '#!/bin/sh\nexit 0\n' > "$WORK/exec-check"
+chmod +x "$WORK/exec-check"
+if ! "$WORK/exec-check" 2>/dev/null; then
+    echo "Cannot run programs from $WORK (noexec?): set TMPDIR to a directory that allows it." >&2
+    exit 1
+fi
 
 passed=0
 failures=0
@@ -141,6 +150,21 @@ expect "user override outside it: root's" \
 expect "user override escaping the home with ..: root's" \
     "$(resolve 0 alice /root BALLER_USER_INSTALL_DIR="$H/../bob/bin")" \
     "$S $H/../bob/bin" "" "1000:1000" 1 ""
+expect "user override with a . component inside the home: owned" \
+    "$(resolve 0 alice /root BALLER_USER_INSTALL_DIR="$H/./bin")" \
+    "$S $H/./bin" "$H/./bin" "1000:1000" 1 ""
+expect "relative user override inside the home: owned" \
+    "$(cd "$H" && resolve 0 alice /root BALLER_USER_INSTALL_DIR=.local/bin)" \
+    "$S .local/bin" ".local/bin" "1000:1000" 1 ""
+ln -s "$WORK/home" "$WORK/home-alias"
+expect "user override through a symlink to the home: owned" \
+    "$(resolve 0 alice /root BALLER_USER_INSTALL_DIR="$WORK/home-alias/alice/bin")" \
+    "$S $WORK/home-alias/alice/bin" "$WORK/home-alias/alice/bin" "1000:1000" 1 ""
+mkdir -p "$WORK/elsewhere"
+ln -s "$WORK/elsewhere" "$H/out-link"
+expect "user override in the home linking out of it: still the invoker's" \
+    "$(resolve 0 alice /root BALLER_USER_INSTALL_DIR="$H/out-link")" \
+    "$S $H/out-link" "$H/out-link" "1000:1000" 1 ""
 expect "user override in a sibling sharing the home's prefix: root's" \
     "$(resolve 0 alice /root BALLER_USER_INSTALL_DIR="${H}2/bin")" \
     "$S ${H}2/bin" "" "1000:1000" 1 ""
@@ -317,6 +341,12 @@ CARGO
         readelf -h "$1" >/dev/null 2>&1 && readelf -S "$1" | grep -q '\.symtab'
     }
 
+    # Whether files $1 and $2 have the same bytes. Not cmp: diffutils is not
+    # in every minimal image (Fedora's), coreutils is.
+    function same_bytes() {
+        [ "$(sha256sum < "$1")" = "$(sha256sum < "$2")" ]
+    }
+
     function tmp_is_empty() {
         [ -z "$(ls -A "$WORK/tmp")" ]
     }
@@ -379,7 +409,7 @@ CARGO
             && [ ! -s "$LOG" ] \
             && grep -q "^Installing $built (built " "$OUT" \
             && is_stripped "$SYS/baller" && is_stripped "$USR/baller" \
-            && cmp -s "$SYS/baller" "$USR/baller" \
+            && same_bytes "$SYS/baller" "$USR/baller" \
             && [ "$(stat -c %a "$USR/baller")" = 755 ] \
             && tmp_is_empty; then
             pass "install honours CARGO_TARGET_DIR=$target_dir, names the binary, installs it stripped"

@@ -74,23 +74,36 @@ function strip_binary() {
 # one on a directory of their choosing. Run as the user, the kernel applies
 # the user's permissions, so a swapped path can only make the install fail.
 # setpriv and runuser come with util-linux; busybox has only su (its own
-# setpriv applet cannot change user), so each is tried once before use.
+# setpriv applet cannot change user), so each is tried once before use. The
+# environment is cleared first: root's may carry secrets from its profile, and
+# the user can read the environment of a process they own.
 INVOKER_RUNNER=""
 function as_invoker() {
     local uid="${BALLER_INSTALL_OWNER%:*}" gid="${BALLER_INSTALL_OWNER#*:}"
+    local user="$BALLER_INSTALL_INVOKER"
+    local clean=(env -i "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    if [ -n "${LANG:-}" ]; then
+        clean+=("LANG=$LANG")
+    fi
     if [ -z "$INVOKER_RUNNER" ]; then
-        if setpriv --reuid="$uid" --regid="$gid" --init-groups -- true >/dev/null 2>&1; then
+        if "${clean[@]}" setpriv --reuid="$uid" --regid="$gid" --init-groups -- true >/dev/null 2>&1; then
             INVOKER_RUNNER=setpriv
-        elif runuser -u "$BALLER_INSTALL_INVOKER" -- true >/dev/null 2>&1; then
+        elif "${clean[@]}" runuser -u "$user" -- true >/dev/null 2>&1; then
             INVOKER_RUNNER=runuser
-        else
+        elif "${clean[@]}" su -s /bin/sh -c true -- "$user" >/dev/null 2>&1; then
             INVOKER_RUNNER=su
+        else
+            INVOKER_RUNNER=none
         fi
     fi
     case "$INVOKER_RUNNER" in
-        setpriv) setpriv --reuid="$uid" --regid="$gid" --init-groups -- "$@" ;;
-        runuser) runuser -u "$BALLER_INSTALL_INVOKER" -- "$@" ;;
-        *) su -s /bin/sh -c '"$@"' -- "$BALLER_INSTALL_INVOKER" sh "$@" ;;
+        setpriv) "${clean[@]}" setpriv --reuid="$uid" --regid="$gid" --init-groups -- "$@" ;;
+        runuser) "${clean[@]}" runuser -u "$user" -- "$@" ;;
+        su) "${clean[@]}" su -s /bin/sh -c '"$@"' -- "$user" sh "$@" ;;
+        *)
+            echo "Error: cannot run anything as $user: need setpriv, runuser or su (util-linux)" >&2
+            return 1
+            ;;
     esac
 }
 
@@ -294,12 +307,34 @@ function run_install() {
     # Strip into a scratch file rather than dist/, so an install under sudo
     # writes nothing into the checkout, and always from cargo's current output,
     # so a dist/ copy left by an older `release` is never what gets installed.
-    local staged
-    staged="$(mktemp)"
-    # Expanded now: `staged` is local, and gone by the time the EXIT trap runs.
-    trap "rm -f -- '$staged'" EXIT
-    strip_binary "$release_binary" "$staged"
-    # mktemp makes it 0600; the invoking user installs their copy from it.
+    # Installing for someone else, root stages in a directory of its own made
+    # in /tmp, not in TMPDIR: that may be the user's (`sudo -E` keeps it on
+    # musl, as does doas with keepenv), where they could swap the file for a
+    # symlink, or root's private one (pam_tmpdir), which they cannot read.
+    # The path is a global so the trap reads it at exit instead of having it
+    # pasted into its code.
+    local stage_parent="${TMPDIR:-/tmp}"
+    if [ -n "$BALLER_INSTALL_INVOKER" ]; then
+        stage_parent=/tmp
+    fi
+    BALLER_STAGE_DIR="$(mktemp -d "$stage_parent/baller-install.XXXXXXXXXX")"
+    trap 'rm -rf -- "$BALLER_STAGE_DIR"' EXIT
+    chmod 0755 "$BALLER_STAGE_DIR"
+    local staged="$BALLER_STAGE_DIR/baller"
+
+    # The build is the invoker's, so read it with their permissions: through
+    # root's, a symlink in their target/ would hand them a copy of a file only
+    # root may read. Root strips its own copy of the bytes.
+    local built_copy="$release_binary"
+    if [ "$BALLER_INSTALL_FOR_USER" = 1 ]; then
+        built_copy="$BALLER_STAGE_DIR/built"
+        if ! as_invoker cat -- "$release_binary" > "$built_copy"; then
+            echo "Error: cannot read $release_binary as $BALLER_INSTALL_INVOKER" >&2
+            return 1
+        fi
+    fi
+    strip_binary "$built_copy" "$staged"
+    # The invoking user installs their copy from it.
     chmod 0644 "$staged"
 
     # A failure per directory is usually a privilege problem, not a build
@@ -374,6 +409,7 @@ function run_install() {
 function run_uninstall() {
     local binary_name="baller"
     local removed=0
+    local failed=""
 
     if [ -n "$BALLER_INSTALL_WARNING" ]; then
         echo "Warning: $BALLER_INSTALL_WARNING" >&2
@@ -382,18 +418,27 @@ function run_uninstall() {
     for install_dir in "${BALLER_INSTALL_DIRS[@]}"; do
         local install_binary="$install_dir/$binary_name"
 
-        if [ -f "$install_binary" ]; then
-            # In the invoker's home, as the invoker, for the reason in as_invoker.
-            local remove=(rm -f -- "$install_binary")
-            if is_owned_install_dir "$install_dir"; then
-                remove=(as_invoker "${remove[@]}")
-            fi
-            if "${remove[@]}" 2>/dev/null; then
+        if [ ! -f "$install_binary" ]; then
+            continue
+        fi
+        # In the invoker's home, as the invoker, for the reason in as_invoker.
+        # Already root, a failure there is not a missing privilege: the copy
+        # is not the invoker's to remove (an install made with `sudo -E` by
+        # an older version left it root's).
+        if is_owned_install_dir "$install_dir"; then
+            if as_invoker rm -f -- "$install_binary"; then
                 removed=$((removed + 1))
                 echo "Removed $install_binary"
             else
-                echo "Skipped $install_binary (needs elevated privileges)" >&2
+                failed="$failed $install_binary"
+                echo "Could not remove $install_binary as $BALLER_INSTALL_INVOKER (see the error above)." >&2
+                echo "If it is root's, take the directory back first: $(elevating_command) chown -R '$BALLER_INSTALL_INVOKER:' '$install_dir'" >&2
             fi
+        elif rm -f "$install_binary" 2>/dev/null; then
+            removed=$((removed + 1))
+            echo "Removed $install_binary"
+        else
+            echo "Skipped $install_binary (needs elevated privileges)" >&2
         fi
     done
 
@@ -413,6 +458,10 @@ function run_uninstall() {
         fi
     fi
 
+    if [ -n "$failed" ]; then
+        echo "Error: uninstall incomplete, still installed:$failed" >&2
+        return 1
+    fi
     if [ "$removed" -eq 0 ]; then
         echo "No baller binary found in: ${BALLER_INSTALL_DIRS[*]}"
         return 1

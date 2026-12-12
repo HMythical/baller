@@ -139,6 +139,13 @@ only a real root login, `su -` or `sudo su -` installs for root itself
 would leave root-owned files in `target/`. Every install prints the binary it
 installs and when it was built.
 
+The scripts that run as root are the ones in your checkout, so running them
+with `sudo` trusts that checkout as much as root. Writing the per-user copy as
+the user is a safeguard against mistakes, such as a symlink left in your home,
+not a privilege boundary. On Fedora and other minimal systems, the user switch
+needs util-linux (`setpriv`, `runuser` or `su`); without it the install stops
+with an error that says so.
+
 `sudo` resets the environment, so settings made before it never reach the
 script: write `sudo CARGO_TARGET_DIR=<dir> ./build/linux/install.sh` (the
 same for `BALLER_*`), not `CARGO_TARGET_DIR=<dir> sudo …`; with `doas`, use
@@ -148,8 +155,9 @@ earlier versions of the scripts need a one-time repair. An earlier
 points it out but does not delete it — remove it once with
 `sudo rm /root/.local/bin/baller`. An earlier `sudo -E install` left
 `~/.local`, `~/.local/bin` and the binary owned by root, so a plain install
-fails to replace it, and a `sudo` install now reports that directory as
-`Failed` (it runs as you there); take them back with
+fails to replace it, a `sudo` install reports that directory as `Failed` and
+a `sudo` uninstall says it could not remove the copy (both run as you there);
+take them back with
 `sudo chown -R "$USER:" ~/.local`.
 
 On Windows the scripts are unchanged: an install from a PowerShell elevated

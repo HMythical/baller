@@ -1,6 +1,22 @@
 .git
 target
 .idea
+.vscode
 .baller
+build/linux/dist
 build/winbuild/dist
 release
+
+# Local tooling and plans: never part of a build, and .claude/ holds
+# settings.local.json.
+.claude
+plans
+PLAN.md
+
+# .gitignore's secrets block, at any depth (.gitignore patterns are recursive,
+# .dockerignore ones are anchored at the context root).
+**/.env
+**/.env.*
+**/*.key
+**/*.pem
+**/credentials

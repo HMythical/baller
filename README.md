@@ -130,6 +130,10 @@ for one command, and `[referee]` in `baller.conf` sets the thresholds. See
 it is set (a relative path is taken from the repository root), and everything
 they ship is stripped.
 
+Docker images for Ubuntu, Fedora and Alpine (a static musl binary that runs on
+any x86_64 Linux) are in `build/linux/docker/`; see "Docker builds" in
+[CONTRIBUTING.md](CONTRIBUTING.md#development-setup).
+
 ### Windows (PowerShell)
 
 ```powershell

@@ -1,0 +1,54 @@
+name: Docker - Linux
+
+# The Dockerfiles build from Cargo.toml, Cargo.lock and src/ alone, so a source
+# change can break them — code that does not build for musl, or a file outside
+# src/ that the build starts to need — without touching build/linux/docker/,
+# and so can a .dockerignore that drops a file the build reads.
+on:
+  workflow_dispatch:
+  push:
+    branches: [ rootdev ]
+    paths:
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'build/linux/docker/**'
+      - '.dockerignore'
+      - '.github/workflows/docker-linux.yml'
+  pull_request:
+    branches: [ rootdev ]
+    paths:
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'build/linux/docker/**'
+      - '.dockerignore'
+      - '.github/workflows/docker-linux.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [ ubuntu, fedora, alpine ]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build and export the stripped binary
+        run: >-
+          docker build -f build/linux/docker/Dockerfile.${{ matrix.distro }}
+          --target artifact --output type=local,dest=out .
+
+      - name: Run the exported binary
+        run: |
+          file out/baller
+          out/baller --version
+
+      # Reuses the build stage cached by the export above.
+      - name: Build the runnable image
+        run: docker build -f build/linux/docker/Dockerfile.${{ matrix.distro }} -t baller:${{ matrix.distro }} .
+
+      - name: Run the image
+        run: docker run --rm baller:${{ matrix.distro }} baller --version

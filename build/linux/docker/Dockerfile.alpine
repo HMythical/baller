@@ -1,18 +1,46 @@
-#!/usr/bin/env bash
-FROM alpine:latest
+# Builds a static B.A.L.L.E.R. on Alpine 3.25 with the stable Rust toolchain.
+# The binary loads no libc at run time, so it runs on any x86_64 Linux. From
+# the repository root, a runnable image:
+#
+#   docker build -f build/linux/docker/Dockerfile.alpine -t baller:alpine .
+#   docker run --rm baller:alpine baller --version
+#
+# or only the stripped binary, exported into build/linux/dist/:
+#
+#   docker build -f build/linux/docker/Dockerfile.alpine --target artifact \
+#       --output type=local,dest=build/linux/dist .
+FROM alpine:3.25 AS build
 
-RUN apk add --no-cache gcc musl-dev perl ca-certificates \
-    && wget -q https://sh.rustup.rs -O - | sh -s -- -y \
-    && source $HOME/.cargo/env \
-    && rustup target add x86_64-unknown-linux-gnu
+RUN apk add --no-cache gcc musl-dev make perl ca-certificates curl
 
+# Every RUN starts a new shell, so sourcing ~/.cargo/env would last one layer.
+# Put the toolchain on PATH for all of them instead.
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --profile minimal --default-toolchain stable
+
+# The manifest and src/ are the whole build: there is no build.rs, and every
+# include_str! target lives in src/.
 WORKDIR /workspace
+COPY Cargo.toml Cargo.lock ./
+COPY src/ src/
 
-COPY Cargo.toml Cargo.lock* /workspace/
-COPY src/ /workspace/src/
+# rustup's host toolchain here is x86_64-unknown-linux-musl, which links
+# statically by default. A *-linux-gnu target would need a glibc cross
+# compiler that Alpine does not have.
+RUN cargo build --release --locked \
+    && mkdir -p /output \
+    && strip -o /output/baller target/release/baller
 
-RUN cargo build --release --target x86_64-unknown-linux-gnu
+FROM scratch AS artifact
+COPY --from=build /output/ /
 
-RUN mkdir -p /output && cp /workspace/target/x86_64-unknown-linux-gnu/release/baller /output/
-
+# Last, so a plain `docker build` gives the runnable image. rustls reads the
+# system's CA store.
+FROM alpine:3.25 AS runtime
+RUN apk add --no-cache ca-certificates
+COPY --from=build /output/baller /usr/local/bin/baller
 CMD ["baller", "--help"]

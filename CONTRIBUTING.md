@@ -174,6 +174,32 @@ real install directory (CI runs it, plus a real `sudo` install):
 bash build/linux/tests/test_build_scripts.sh
 ```
 
+**Docker builds.** `build/linux/docker/` has one Dockerfile per distribution —
+`Dockerfile.ubuntu` (24.04), `Dockerfile.fedora` (45) and `Dockerfile.alpine`
+(3.25) — each building the release binary with the stable toolchain from
+`Cargo.toml`, `Cargo.lock` and `src/` (`cargo build --release --locked`). Run
+from the repository root, a plain `docker build` gives a runnable image with
+`baller` in `/usr/local/bin` and the CA certificates it needs, and
+`--target artifact --output` exports only the stripped binary instead (this
+needs BuildKit, Docker's default builder since 23.0):
+
+```bash
+docker build -f build/linux/docker/Dockerfile.ubuntu -t baller:ubuntu .
+docker run --rm baller:ubuntu baller --version
+
+docker build -f build/linux/docker/Dockerfile.alpine --target artifact \
+    --output type=local,dest=build/linux/dist .
+```
+
+The Alpine binary is static (musl, static-pie) and runs on any x86_64 Linux; the
+Ubuntu and Fedora ones link that distribution's glibc. `.dockerignore` keeps
+`target/`, both `dist/` directories, `.claude/`, `plans/`, `PLAN.md` and
+secret-looking files (`.env`, `.env.*`, `*.key`, `*.pem`, `credentials`, at any
+depth) out of every build context, the Windows cross-build's `COPY . .`
+included. CI (`.github/workflows/docker-linux.yml`) builds all three, and runs
+both the exported binary and the image, on changes to `src/`, the Cargo files,
+the Dockerfiles or `.dockerignore`, and on demand.
+
 You can also use `cargo` directly. See [`docs/contributing.md`](docs/contributing.md) for the full project layout, configuration file format, and dependency list.
 
 ---

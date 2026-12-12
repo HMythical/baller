@@ -4,8 +4,16 @@ use crate::core::downloader::Downloader;
 use crate::core::registry::{RegistryClient, RegistrySource};
 use crate::error::error::BallError;
 use crate::http::HttpClient;
+use crate::platform::common::PlatformManager;
 use crate::security::Referee;
 use crate::utils::fs::ensure_dir;
+use std::path::PathBuf;
+
+#[cfg(target_os = "linux")]
+use crate::platform::linux::LinuxManager as ActiveManager;
+
+#[cfg(target_os = "windows")]
+use crate::platform::windows::WindowsManager as ActiveManager;
 
 /// Resolve the configured `source_order` into the chain the registry client
 /// actually queries: entries whose source is disabled — and names that match no
@@ -100,5 +108,15 @@ impl AppContext {
             referee,
             flags,
         })
+    }
+
+    /// Where a binary is linked when nothing says otherwise: no
+    /// `--install-dir`, and no link directory recorded for the package.
+    ///
+    /// The one place that answers it, so every command links new packages
+    /// into the same directory and finds legacy rows' links there. Today it
+    /// is the platform default (`~/.local/bin`, `%LOCALAPPDATA%\baller\bin`).
+    pub fn default_link_dir(&self) -> Result<PathBuf, BallError> {
+        ActiveManager::get_install_dir()
     }
 }

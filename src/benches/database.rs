@@ -38,7 +38,7 @@ pub fn bench_db_operations(c: &mut Criterion) {
                 vulnerabilities: Vec::new(),
             };
 
-            let _ = db.insert_package(&package, "/install/path", None, None, true);
+            let _ = db.insert_package(&package, "/install/path", None, None, None, true);
             let _ = black_box(db.get_package(&name));
         });
 

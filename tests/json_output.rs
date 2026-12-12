@@ -502,6 +502,47 @@ fn test_json_read_only_commands_print_one_document() {
     }
 }
 
+#[test]
+fn test_json_roster_rows_carry_their_link_dir() {
+    let sandbox = Sandbox::new("roster_link_dir");
+    // Seeded the way a row recorded before baller kept track looks
+    sandbox.seed_package("serde", "1.0.229");
+
+    let list = document(&sandbox.run(&["--json", "roster"]));
+    let row = &list["packages"][0];
+    assert!(
+        row.as_object().unwrap().contains_key("link_dir"),
+        "no link_dir in {}",
+        row
+    );
+    assert_eq!(row["link_dir"], Value::Null);
+
+    let detail = document(&sandbox.run(&["--json", "roster", "serde"]));
+    assert_eq!(detail["package"]["link_dir"], Value::Null);
+
+    // A recorded directory comes back as recorded
+    let db = rusqlite::Connection::open(sandbox.dir.join("db").join("baller.db")).unwrap();
+    let custom = sandbox.dir.join("custom-bin").to_string_lossy().to_string();
+    db.execute(
+        "UPDATE installed_packages SET link_dir = ?1 WHERE name = 'serde'",
+        [&custom],
+    )
+    .unwrap();
+    drop(db);
+    let detail = document(&sandbox.run(&["--json", "roster", "serde"]));
+    assert_eq!(detail["package"]["link_dir"], json!(custom));
+}
+
+#[test]
+fn test_json_eject_always_lists_the_links_it_left() {
+    let sandbox = Sandbox::new("eject_links_left");
+    let missing = sandbox.dir.join("missing");
+    sandbox.seed_installed("a-pkg", "1.0.0", "github", "owner/repo", &missing, true);
+
+    let value = document(&sandbox.run(&["--json", "--yes", "eject", "a-pkg"]));
+    assert_eq!(value["links_left"], json!([]));
+}
+
 // ------------------------------------------------------------- roster search
 
 /// Every registry source switched off, so a search answers at once, with

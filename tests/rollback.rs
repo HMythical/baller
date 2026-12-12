@@ -12,11 +12,16 @@
 //! Unix symlink under `$HOME/.local/bin` and the copy Windows makes under
 //! `%LOCALAPPDATA%\baller\bin`. `BALLER_TEST_BIN` overrides the binary, as in
 //! `json_output.rs`, so a Windows build of this test can run on a Windows host.
+//!
+//! The last group follows a link made with `build --install-dir` through every
+//! command that touches it — eject, update, a failed update, substitute,
+//! `draft --force`, rebuilds — and checks it stays in the recorded directory
+//! and nothing appears in the default one (#51).
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -167,17 +172,23 @@ impl Sandbox {
     /// Run baller with `args`, Referee off: these cases are about rollback,
     /// not about what the gate would say.
     fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().expect("run the baller binary")
+    }
+
+    /// The command `run` runs, for a case that needs another working
+    /// directory or `PATH`.
+    fn command(&self, args: &[&str]) -> Command {
         let mut full = vec!["--config", self.dir.to_str().unwrap(), "--no-referee"];
         full.extend_from_slice(args);
-        Command::new(baller_bin())
+        let mut command = Command::new(baller_bin());
+        command
             .args(&full)
             .env("HOME", &self.dir)
             .env("USERPROFILE", &self.dir)
             .env("LOCALAPPDATA", &self.dir)
             .env_remove("BALLER_LOG")
-            .stdin(Stdio::null())
-            .output()
-            .expect("run the baller binary")
+            .stdin(Stdio::null());
+        command
     }
 
     fn succeeds(&self, args: &[&str]) {
@@ -241,28 +252,54 @@ impl Sandbox {
             .unwrap()
     }
 
+    /// The default link directory: `$HOME/.local/bin`, or
+    /// `%LOCALAPPDATA%\baller\bin` on Windows.
+    fn default_dir(&self) -> PathBuf {
+        #[cfg(windows)]
+        let dir = self.dir.join("baller").join("bin");
+        #[cfg(not(windows))]
+        let dir = self.dir.join(".local").join("bin");
+        dir
+    }
+
     /// The file baller exposes `name` as: a symlink on Unix, a copy on Windows.
     fn exposed(&self, name: &str) -> PathBuf {
-        #[cfg(windows)]
-        let path = self
-            .dir
-            .join("baller")
-            .join("bin")
-            .join(format!("{}.exe", name));
-        #[cfg(not(windows))]
-        let path = self.dir.join(".local").join("bin").join(name);
-        path
+        exposed_in(&self.default_dir(), name)
     }
 
     /// The version `name`'s exposed binary runs, read from the script in it;
     /// `None` when nothing is exposed or the symlink dangles.
     fn exposed_version(&self, name: &str) -> Option<String> {
-        let script = std::fs::read_to_string(self.exposed(name)).ok()?;
-        script
-            .lines()
-            .nth(1)?
-            .strip_prefix(&format!("echo {} ", name))
-            .map(str::to_string)
+        version_in(&self.default_dir(), name)
+    }
+
+    /// The link directory the roster records for `name`.
+    fn link_dir(&self, name: &str) -> Option<String> {
+        let db = rusqlite::Connection::open(self.dir.join("db").join("baller.db")).unwrap();
+        db.query_row(
+            "SELECT link_dir FROM installed_packages WHERE name = ?1",
+            [name],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    /// A manifest for `name` at `version` that downloads from `registry`, in
+    /// a directory of its own.
+    fn manifest(&self, registry: &Registry, name: &str, version: &str) -> String {
+        let dir = self.dir.join(format!("manifest-{}-{}", name, version));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("baller.toml"),
+            format!(
+                "name = \"{name}\"\nversion = \"{version}\"\n\
+                 download_url = \"{base}/files/{name}-{version}.tar.gz\"\n\n\
+                 [source]\nGitHub = {{ owner = \"owner\", repo = \"{name}\" }}\n",
+                base = registry.base
+            ),
+        )
+        .unwrap();
+        dir.to_string_lossy().to_string()
     }
 
     fn extract_dir(&self, name: &str, version: &str) -> PathBuf {
@@ -340,6 +377,55 @@ impl Drop for Sandbox {
 
 fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).to_string()
+}
+
+/// The file `name` is exposed as in `dir`.
+fn exposed_in(dir: &Path, name: &str) -> PathBuf {
+    #[cfg(windows)]
+    let path = dir.join(format!("{}.exe", name));
+    #[cfg(not(windows))]
+    let path = dir.join(name);
+    path
+}
+
+/// The version `name` is exposed at in `dir`, read from the script.
+fn version_in(dir: &Path, name: &str) -> Option<String> {
+    let script = std::fs::read_to_string(exposed_in(dir, name)).ok()?;
+    script
+        .lines()
+        .nth(1)?
+        .strip_prefix(&format!("echo {} ", name))
+        .map(str::to_string)
+}
+
+/// Whether anything is at `path`, a dangling symlink included.
+fn occupied(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// `dir` as the roster records a link directory.
+/// `dir` as baller records it: canonical, and on Windows a drive path
+/// without the verbatim `\\?\` prefix `canonicalize` gives it.
+fn canonical(dir: &Path) -> String {
+    let path = std::fs::canonicalize(dir)
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    match path.strip_prefix(r"\\?\") {
+        Some(rest) if cfg!(windows) && rest.as_bytes().get(1) == Some(&b':') => rest.to_string(),
+        _ => path,
+    }
+}
+
+fn document(out: &Output) -> Value {
+    assert!(out.status.success(), "{}", stderr(out));
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout is not one JSON document ({}):\n{}",
+            e,
+            String::from_utf8_lossy(&out.stdout)
+        )
+    })
 }
 
 /// Assert the rollback warning names exactly `names`, in any order: the
@@ -616,4 +702,419 @@ fn test_an_update_whose_old_tree_cannot_be_moved_aside_deletes_nothing() {
     sandbox.assert_installed("tool", "1.0.0");
     assert!(recorded.join("tool").is_file(), "nothing may be deleted");
     assert!(!sandbox.extract_dir("tool", "2.0.0").exists());
+}
+
+// ------------------------------------- links made with --install-dir (#51)
+
+/// A custom link directory, as `build --install-dir` takes one.
+fn custom(sandbox: &Sandbox) -> PathBuf {
+    sandbox.dir.join("custom-bin")
+}
+
+#[test]
+fn test_eject_removes_the_link_build_made_in_its_install_dir() {
+    let registry = Registry::start();
+    registry.publish("tool", "1.0.0", &[], false);
+    let sandbox = Sandbox::new("install_dir_eject", &registry);
+    let x = custom(&sandbox);
+    let manifest = sandbox.manifest(&registry, "tool", "1.0.0");
+
+    sandbox.succeeds(&["build", &manifest, "--install-dir", x.to_str().unwrap()]);
+
+    assert_eq!(version_in(&x, "tool").as_deref(), Some("1.0.0"));
+    assert!(
+        !occupied(&sandbox.exposed("tool")),
+        "nothing in the default dir"
+    );
+    assert_eq!(sandbox.link_dir("tool"), Some(canonical(&x)));
+    let detail = sandbox.run(&["roster", "tool"]);
+    let text = String::from_utf8_lossy(&detail.stdout).to_string();
+    let linked_as = exposed_in(Path::new(&canonical(&x)), "tool");
+    assert!(
+        text.contains(&format!("Linked As: {}", linked_as.display())),
+        "{}",
+        text
+    );
+    let value = document(&sandbox.run(&["--json", "roster", "tool"]));
+    assert_eq!(value["package"]["link_dir"], json!(canonical(&x)));
+
+    sandbox.succeeds(&["--yes", "eject", "tool"]);
+
+    assert!(
+        !occupied(&exposed_in(&x, "tool")),
+        "the custom link must go"
+    );
+    assert!(!occupied(&sandbox.exposed("tool")));
+}
+
+#[test]
+fn test_update_relinks_in_the_recorded_dir() {
+    let registry = Registry::start();
+    registry.publish("tool", "1.0.0", &[], false);
+    let sandbox = Sandbox::new("install_dir_update", &registry);
+    let x = custom(&sandbox);
+    let manifest = sandbox.manifest(&registry, "tool", "1.0.0");
+    sandbox.succeeds(&["build", &manifest, "--install-dir", x.to_str().unwrap()]);
+
+    registry.publish("tool", "2.0.0", &[], false);
+    sandbox.succeeds(&["update", "tool"]);
+
+    assert_eq!(version_in(&x, "tool").as_deref(), Some("2.0.0"));
+    assert!(
+        !occupied(&sandbox.exposed("tool")),
+        "no second link in the default dir"
+    );
+    assert_eq!(sandbox.link_dir("tool"), Some(canonical(&x)));
+    assert!(!sandbox.extract_dir("tool", "1.0.0").exists());
+}
+
+#[test]
+fn test_a_failed_update_puts_the_old_link_back_in_the_recorded_dir() {
+    let registry = Registry::start();
+    registry.publish("tool", "1.0.0", &[], false);
+    let sandbox = Sandbox::new("install_dir_update_fail", &registry);
+    let x = custom(&sandbox);
+    let manifest = sandbox.manifest(&registry, "tool", "1.0.0");
+    sandbox.succeeds(&["build", &manifest, "--install-dir", x.to_str().unwrap()]);
+
+    // The new release links into X, then the old tree cannot be pruned: the
+    // update is rolled back after the new link was made.
+    let not_a_dir = sandbox.dir.join("cache").join("not-a-dir");
+    std::fs::write(&not_a_dir, "not a directory").unwrap();
+    sandbox.set_install_path("tool", &not_a_dir);
+    registry.publish("libnew", "1.0.0", &[], false);
+    registry.publish("tool", "2.0.0", &["libnew"], false);
+    let err = sandbox.fails(&["update", "tool"]);
+
+    assert_reports_rollback(&err, &["libnew", "tool"]);
+    assert_eq!(version_in(&x, "tool").as_deref(), Some("1.0.0"));
+    assert!(
+        !occupied(&sandbox.exposed("tool")),
+        "nothing in the default dir"
+    );
+    sandbox.assert_gone("libnew", "1.0.0");
+    assert_eq!(sandbox.link_dir("tool"), Some(canonical(&x)));
+}
+
+#[test]
+fn test_substitute_links_the_replacement_where_the_old_package_was() {
+    let registry = Registry::start();
+    registry.publish("old", "1.0.0", &[], false);
+    registry.publish("new", "1.0.0", &[], false);
+    let sandbox = Sandbox::new("install_dir_substitute", &registry);
+    let x = custom(&sandbox);
+    let manifest = sandbox.manifest(&registry, "old", "1.0.0");
+    sandbox.succeeds(&["build", &manifest, "--install-dir", x.to_str().unwrap()]);
+
+    sandbox.succeeds(&["--yes", "substitute", "old", "new"]);
+
+    assert!(!occupied(&exposed_in(&x, "old")), "the old link must go");
+    assert_eq!(version_in(&x, "new").as_deref(), Some("1.0.0"));
+    assert!(
+        !occupied(&sandbox.exposed("new")),
+        "nothing in the default dir"
+    );
+    assert_eq!(sandbox.link_dir("new"), Some(canonical(&x)));
+    assert_eq!(sandbox.roster(), vec!["new"]);
+}
+
+#[test]
+fn test_a_forced_draft_stays_in_the_recorded_dir() {
+    let registry = Registry::start();
+    registry.publish("tool", "1.0.0", &[], false);
+    let sandbox = Sandbox::new("install_dir_draft", &registry);
+    let x = custom(&sandbox);
+    let manifest = sandbox.manifest(&registry, "tool", "1.0.0");
+    sandbox.succeeds(&["build", &manifest, "--install-dir", x.to_str().unwrap()]);
+
+    registry.publish("tool", "2.0.0", &[], false);
+    sandbox.succeeds(&["draft", "tool", "--force"]);
+
+    assert_eq!(version_in(&x, "tool").as_deref(), Some("2.0.0"));
+    assert!(
+        !occupied(&sandbox.exposed("tool")),
+        "nothing in the default dir"
+    );
+    assert_eq!(sandbox.link_dir("tool"), Some(canonical(&x)));
+}
+
+#[test]
+fn test_a_rebuild_moves_the_link_only_with_install_dir() {
+    let registry = Registry::start();
+    registry.publish("tool", "1.0.0", &[], false);
+    let sandbox = Sandbox::new("install_dir_rebuild", &registry);
+    let x = custom(&sandbox);
+    let y = sandbox.dir.join("other-bin");
+    let manifest = sandbox.manifest(&registry, "tool", "1.0.0");
+    sandbox.succeeds(&["build", &manifest, "--install-dir", x.to_str().unwrap()]);
+
+    // Without the flag a rebuild stays where the roster says
+    sandbox.succeeds(&["build", &manifest, "--force"]);
+    assert_eq!(version_in(&x, "tool").as_deref(), Some("1.0.0"));
+    assert!(!occupied(&sandbox.exposed("tool")));
+
+    // With it the link moves, and the old one goes
+    sandbox.succeeds(&[
+        "build",
+        &manifest,
+        "--force",
+        "--install-dir",
+        y.to_str().unwrap(),
+    ]);
+    assert_eq!(version_in(&y, "tool").as_deref(), Some("1.0.0"));
+    assert!(!occupied(&exposed_in(&x, "tool")), "the old link must go");
+    assert_eq!(sandbox.link_dir("tool"), Some(canonical(&y)));
+}
+
+#[test]
+fn test_a_rebuild_into_the_same_dir_spelled_differently_keeps_its_link() {
+    let registry = Registry::start();
+    registry.publish("tool", "1.0.0", &[], false);
+    registry.publish("tool", "2.0.0", &[], false);
+    let sandbox = Sandbox::new("install_dir_same", &registry);
+    let x = custom(&sandbox);
+    let v1 = sandbox.manifest(&registry, "tool", "1.0.0");
+    let v2 = sandbox.manifest(&registry, "tool", "2.0.0");
+    sandbox.succeeds(&["build", &v1, "--install-dir", x.to_str().unwrap()]);
+
+    // `sub/../custom-bin` is X: comparing the text, the prototype "moved"
+    // the link out of X and deleted the one it had just made there.
+    std::fs::create_dir_all(sandbox.dir.join("sub")).unwrap();
+    let spelled = sandbox.dir.join("sub").join("..").join("custom-bin");
+    sandbox.succeeds(&[
+        "build",
+        &v2,
+        "--force",
+        "--install-dir",
+        spelled.to_str().unwrap(),
+    ]);
+
+    assert_eq!(version_in(&x, "tool").as_deref(), Some("2.0.0"));
+    assert_eq!(sandbox.link_dir("tool"), Some(canonical(&x)));
+}
+
+#[test]
+fn test_a_relative_install_dir_is_recorded_absolute() {
+    let registry = Registry::start();
+    registry.publish("tool", "1.0.0", &[], false);
+    let sandbox = Sandbox::new("install_dir_relative", &registry);
+    let manifest = sandbox.manifest(&registry, "tool", "1.0.0");
+    let work = sandbox.dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+
+    let out = sandbox
+        .command(&["build", &manifest, "--install-dir", "rel-bin"])
+        .current_dir(&work)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let linked = work.join("rel-bin");
+    assert_eq!(version_in(&linked, "tool").as_deref(), Some("1.0.0"));
+    assert_eq!(sandbox.link_dir("tool"), Some(canonical(&linked)));
+
+    // Ejected from anywhere else, the recorded directory still means the same
+    let out = sandbox
+        .command(&["--yes", "eject", "tool"])
+        .current_dir(&sandbox.dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!occupied(&exposed_in(&linked, "tool")));
+}
+
+#[test]
+fn test_a_dry_run_reports_the_directory_a_build_would_use() {
+    let registry = Registry::start();
+    registry.publish("tool", "1.0.0", &[], false);
+    let sandbox = Sandbox::new("install_dir_dry_run", &registry);
+    let x = custom(&sandbox);
+    let manifest = sandbox.manifest(&registry, "tool", "1.0.0");
+    // A Cargo project of the same name: its dry run compiles nothing
+    let project = sandbox.dir.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"tool\"\nversion = \"1.0.0\"\n",
+    )
+    .unwrap();
+    let project = project.to_string_lossy().to_string();
+
+    // Nothing on the roster yet: the default directory
+    let value = document(&sandbox.run(&["--json", "build", "--dry-run", &manifest]));
+    assert_eq!(
+        value["install_dir"],
+        json!(sandbox.default_dir().to_string_lossy())
+    );
+
+    sandbox.succeeds(&["build", &manifest, "--install-dir", x.to_str().unwrap()]);
+
+    // Over a row linked in X, both paths report X, where a rebuild stays
+    for target in [&manifest, &project] {
+        let value = document(&sandbox.run(&["--json", "build", "--dry-run", target]));
+        assert_eq!(value["install_dir"], json!(canonical(&x)), "{}", target);
+    }
+}
+
+/// A system or cargo package is installed by its own tool and never linked,
+/// so its dry run reports no link directory, as before link directories were
+/// recorded.
+#[test]
+fn test_a_dry_run_of_a_package_baller_does_not_link_reports_no_dir() {
+    let registry = Registry::start();
+    let sandbox = Sandbox::new("install_dir_dry_run_unlinked", &registry);
+    let mut sources = vec![("crate-tool", "Cargo = { crate_name = \"crate-tool\" }")];
+    if cfg!(target_os = "linux") {
+        sources.push(("apt-tool", "System = { manager = \"apt\" }"));
+    }
+    for (name, source) in sources {
+        let dir = sandbox.dir.join(format!("manifest-{}", name));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("baller.toml"),
+            format!("name = \"{name}\"\nversion = \"1.0.0\"\n\n[source]\n{source}\n"),
+        )
+        .unwrap();
+        let manifest = dir.to_string_lossy().to_string();
+
+        let value = document(&sandbox.run(&["--json", "build", "--dry-run", &manifest]));
+        assert_eq!(value["install_dir"], Value::Null, "{}", name);
+        let out = sandbox.run(&["build", "--dry-run", &manifest]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("Install dir:"),
+            "{}",
+            name
+        );
+    }
+}
+
+/// A dry run links nothing and a move names its directory, so neither needs
+/// the default link directory: with `HOME` unset (on Unix the default comes
+/// from it) both dry runs succeed and report `the platform default`, a dry
+/// run over a row linked in X still reports X, and `build --force
+/// --install-dir Y` still moves the link out of X.
+#[cfg(unix)]
+#[test]
+fn test_dry_runs_and_moves_need_no_default_dir() {
+    let registry = Registry::start();
+    registry.publish("tool", "1.0.0", &[], false);
+    let sandbox = Sandbox::new("install_dir_no_home", &registry);
+    let x = custom(&sandbox);
+    let y = sandbox.dir.join("other-bin");
+    let manifest = sandbox.manifest(&registry, "tool", "1.0.0");
+    let project = sandbox.dir.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"tool\"\nversion = \"1.0.0\"\n",
+    )
+    .unwrap();
+    let project = project.to_string_lossy().to_string();
+    let without_home = |args: &[&str]| {
+        let mut command = sandbox.command(args);
+        command.env_remove("HOME");
+        command.output().expect("run the baller binary")
+    };
+
+    for target in [&manifest, &project] {
+        let out = without_home(&["--json", "build", "--dry-run", target]);
+        assert_eq!(
+            document(&out)["install_dir"],
+            json!("the platform default"),
+            "{}",
+            target
+        );
+    }
+
+    sandbox.succeeds(&["build", &manifest, "--install-dir", x.to_str().unwrap()]);
+    for target in [&manifest, &project] {
+        let out = without_home(&["--json", "build", "--dry-run", target]);
+        assert_eq!(
+            document(&out)["install_dir"],
+            json!(canonical(&x)),
+            "{}",
+            target
+        );
+    }
+
+    let out = without_home(&[
+        "build",
+        &manifest,
+        "--force",
+        "--install-dir",
+        y.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!occupied(&exposed_in(&x, "tool")));
+    assert_eq!(version_in(&y, "tool").as_deref(), Some("1.0.0"));
+}
+
+/// A `cargo` stand-in that "compiles" a script into `target/release`, so the
+/// Cargo-project path runs without a toolchain or a compile.
+#[cfg(unix)]
+fn fake_cargo(sandbox: &Sandbox, name: &str, version: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = sandbox.dir.join("fake-cargo");
+    std::fs::create_dir_all(&bin).unwrap();
+    let cargo = bin.join("cargo");
+    std::fs::write(
+        &cargo,
+        format!(
+            "#!/bin/sh\nmkdir -p target/release\n\
+             printf '#!/bin/sh\\necho {name} {version}\\n' > target/release/{name}\n\
+             chmod +x target/release/{name}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn test_a_cargo_project_built_into_an_install_dir_ejects_from_it() {
+    let registry = Registry::start();
+    let sandbox = Sandbox::new("install_dir_cargo", &registry);
+    let x = custom(&sandbox);
+    let y = sandbox.dir.join("other-bin");
+    let project = sandbox.dir.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"cargotool\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let path = fake_cargo(&sandbox, "cargotool", "0.1.0");
+    let build = |extra: &[&str]| {
+        let mut args = vec!["build", project.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        let out = sandbox.command(&args).env("PATH", &path).output().unwrap();
+        assert!(out.status.success(), "{:?}: {}", args, stderr(&out));
+    };
+
+    build(&["--install-dir", x.to_str().unwrap()]);
+
+    let binary = project.join("target").join("release").join("cargotool");
+    assert_eq!(
+        std::fs::read_link(exposed_in(&x, "cargotool")).unwrap(),
+        binary
+    );
+    assert_eq!(sandbox.link_dir("cargotool"), Some(canonical(&x)));
+    assert!(!occupied(&sandbox.exposed("cargotool")));
+
+    // Moved by a rebuild: the old link was probed before the compile
+    build(&["--force", "--install-dir", y.to_str().unwrap()]);
+    assert!(!occupied(&exposed_in(&x, "cargotool")));
+    assert_eq!(version_in(&y, "cargotool").as_deref(), Some("0.1.0"));
+
+    sandbox.succeeds(&["--yes", "eject", "cargotool"]);
+
+    assert!(!occupied(&exposed_in(&y, "cargotool")), "the link must go");
+    assert!(binary.is_file(), "the project's own build output stays");
+    assert_eq!(sandbox.row("cargotool"), None);
 }

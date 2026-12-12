@@ -1,17 +1,22 @@
 //! `eject` removes the tree the roster recorded, and nothing it did not
-//! install (#63, #62, the eject half of #57).
+//! install (#63, #62, the eject half of #57) — including at the link path:
+//! only the link baller made, in the directory the roster recorded (#51).
 //!
 //! Each case drives the real binary against a roster seeded directly in its
-//! SQLite database, so the recorded `install_path` can be anything a real row
-//! could hold — an unconventional tree under the cache, a path outside it, a
-//! file where a directory should be — and then checks the roster, the exposed
-//! binary and the cache directly.
+//! SQLite database, so the recorded `install_path`, binary and link directory
+//! can be anything a real row could hold — an unconventional tree under the
+//! cache, a path outside it, a file where a directory should be, a custom
+//! link directory or none (a row from before baller recorded one) — and then
+//! checks the roster, the exposed binary and the cache directly.
 //!
-//! The binary is exposed as a symlink under `$HOME/.local/bin` on Unix and as
-//! a copy under `%LOCALAPPDATA%\baller\bin` on Windows; only fixture creation
-//! is platform-specific, so every case runs on both. `BALLER_TEST_BIN`
-//! overrides the binary, as in `json_output.rs`, so a Windows build of this
-//! test can run on a Windows host.
+//! The binary is exposed as a symlink on Unix and as a copy on Windows, by
+//! default under `$HOME/.local/bin` or `%LOCALAPPDATA%\baller\bin` (both in
+//! the sandbox). Fixtures are platform-specific, and so are a few outcomes:
+//! Windows trusts everything in its own default directory, and elsewhere owns
+//! a copy only when its bytes match the recorded binary. Each case says which
+//! directory it uses and what Windows does. `BALLER_TEST_BIN` overrides the
+//! binary, as in `json_output.rs`, so a Windows build of this test can run on
+//! a Windows host.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -104,7 +109,20 @@ impl Sandbox {
         .unwrap();
     }
 
-    /// A row as an archive install records it: a GitHub source and a tree.
+    /// Record `name` as linked into `dir`, canonical as an install records it.
+    /// A row left without one is a legacy row: linked in the default dir.
+    fn set_link_dir(&self, name: &str, dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        let db = rusqlite::Connection::open(self.dir.join("db").join("baller.db")).unwrap();
+        db.execute(
+            "UPDATE installed_packages SET link_dir = ?1 WHERE name = ?2",
+            rusqlite::params![std::fs::canonicalize(dir).unwrap().to_string_lossy(), name],
+        )
+        .unwrap();
+    }
+
+    /// A row as an archive install records it: a GitHub source, a tree, and
+    /// the binary inside it.
     fn seed_archive(&self, name: &str, install_path: &Path, user_installed: bool) {
         self.seed(
             name,
@@ -114,6 +132,7 @@ impl Sandbox {
             &install_path.to_string_lossy(),
             user_installed,
         );
+        self.set_bin_path(name, &install_path.join(name));
     }
 
     /// The roster row for `name`: `(version, install_path)`.
@@ -131,29 +150,92 @@ impl Sandbox {
         self.dir.join("cache")
     }
 
-    /// The file baller exposes `name` as: a symlink on Unix, a copy on Windows.
-    fn exposed(&self, name: &str) -> PathBuf {
+    /// The default link directory: `$HOME/.local/bin`, or
+    /// `%LOCALAPPDATA%\baller\bin` on Windows.
+    fn default_dir(&self) -> PathBuf {
         #[cfg(windows)]
-        let path = self
-            .dir
-            .join("baller")
-            .join("bin")
-            .join(format!("{}.exe", name));
+        let dir = self.dir.join("baller").join("bin");
         #[cfg(not(windows))]
-        let path = self.dir.join(".local").join("bin").join(name);
-        path
+        let dir = self.dir.join(".local").join("bin");
+        dir
     }
 
-    /// Expose `binary` as `name` the way an install does: a symlink to it on
-    /// Unix, a copy of it on Windows.
-    fn expose(&self, name: &str, binary: &Path) {
-        let exposed = self.exposed(name);
-        std::fs::create_dir_all(exposed.parent().unwrap()).unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(binary, &exposed).unwrap();
-        #[cfg(windows)]
-        std::fs::copy(binary, &exposed).unwrap();
+    /// A link directory of the user's choosing, as `build --install-dir` makes.
+    fn custom_dir(&self) -> PathBuf {
+        self.dir.join("custom-bin")
     }
+
+    /// The file baller exposes `name` as in the default directory.
+    fn exposed(&self, name: &str) -> PathBuf {
+        exposed_in(&self.default_dir(), name)
+    }
+
+    /// Expose `binary` as `name` in the default directory.
+    fn expose(&self, name: &str, binary: &Path) {
+        expose_in(&self.default_dir(), name, binary);
+    }
+}
+
+/// The file `name` is exposed as in `dir`: `<dir>/<name>` on Unix,
+/// `<dir>\<name>.exe` on Windows.
+fn exposed_in(dir: &Path, name: &str) -> PathBuf {
+    #[cfg(windows)]
+    let path = dir.join(format!("{}.exe", name));
+    #[cfg(not(windows))]
+    let path = dir.join(name);
+    path
+}
+
+/// Expose `binary` as `name` in `dir` the way an install does: a symlink to
+/// it on Unix, a copy of it on Windows.
+fn expose_in(dir: &Path, name: &str, binary: &Path) {
+    let exposed = exposed_in(dir, name);
+    std::fs::create_dir_all(dir).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(binary, &exposed).unwrap();
+    #[cfg(windows)]
+    std::fs::copy(binary, &exposed).unwrap();
+}
+
+/// Put something baller did not make at `name`'s link path in `dir`: a
+/// symlink to another program on Unix, a different program on Windows.
+fn expose_foreign(dir: &Path, name: &str) {
+    let exposed = exposed_in(dir, name);
+    std::fs::create_dir_all(dir).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.join("someone-elses-program"), &exposed).unwrap();
+    #[cfg(windows)]
+    std::fs::write(&exposed, "someone else's program").unwrap();
+}
+
+/// The user's own file at `name`'s link path in `dir`.
+fn users_file(dir: &Path, name: &str) -> PathBuf {
+    let path = exposed_in(dir, name);
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(&path, "the user's own").unwrap();
+    path
+}
+
+/// Whether anything is at `path`, a dangling symlink included.
+fn occupied(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// The `--json` eject document's `links_left`, as strings.
+fn links_left(value: &Value) -> Vec<String> {
+    value["links_left"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no links_left array in {}", value))
+        .iter()
+        .map(|path| path.as_str().unwrap().to_string())
+        .collect()
+}
+
+/// `name`'s link path in `dir` as the roster records the directory.
+fn recorded_link(dir: &Path, name: &str) -> String {
+    exposed_in(&std::fs::canonicalize(dir).unwrap(), name)
+        .to_string_lossy()
+        .to_string()
 }
 
 impl Drop for Sandbox {
@@ -492,4 +574,203 @@ fn test_a_failed_dependency_check_does_not_remove_the_orphan() {
     assert_eq!(document(&out)["code"], "InvalidConfig");
     assert!(sandbox.row("libdep").is_some());
     assert!(orphan.join("libdep").is_file());
+}
+
+// ---------------------------------------------- only baller's links (#51)
+
+#[test]
+fn test_eject_removes_the_link_in_the_recorded_custom_dir() {
+    // Custom dir; Windows: the copy matches the recorded binary, so it goes too.
+    let sandbox = Sandbox::new("custom_dir");
+    let recorded = tree(&sandbox.cache().join("tool-1.0.0"), "tool", "binary");
+    sandbox.seed_archive("tool", &recorded, true);
+    let custom = sandbox.custom_dir();
+    expose_in(&custom, "tool", &recorded.join("tool"));
+    sandbox.set_link_dir("tool", &custom);
+    // The default path holds the user's own file; it is not where baller
+    // linked this package, so it is not even looked at.
+    let own = users_file(&sandbox.default_dir(), "tool");
+
+    let out = sandbox.run(&["--json", "--yes", "eject", "tool"]);
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    let value = document(&out);
+    assert_eq!(links_left(&value), Vec::<String>::new());
+    assert!(
+        !occupied(&exposed_in(&custom, "tool")),
+        "the link in the recorded dir must be removed"
+    );
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), "the user's own");
+    assert_eq!(sandbox.row("tool"), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_eject_keeps_a_users_file_at_a_legacy_rows_default_path() {
+    // Default dir, legacy row (no recorded dir). Unix only: Windows trusts
+    // everything in its own default directory by design.
+    for json in [false, true] {
+        let sandbox = Sandbox::new("legacy_users_file");
+        let recorded = tree(&sandbox.cache().join("tool-1.0.0"), "tool", "binary");
+        sandbox.seed_archive("tool", &recorded, true);
+        let own = users_file(&sandbox.default_dir(), "tool");
+
+        let out = if json {
+            sandbox.run(&["--json", "--yes", "eject", "tool"])
+        } else {
+            sandbox.run(&["--yes", "eject", "tool"])
+        };
+
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(std::fs::read_to_string(&own).unwrap(), "the user's own");
+        assert_eq!(sandbox.row("tool"), None, "the eject itself succeeds");
+        assert!(!recorded.exists());
+        if json {
+            assert_eq!(
+                links_left(&document(&out)),
+                vec![own.to_string_lossy().to_string()]
+            );
+        } else {
+            let err = stderr(&out);
+            assert!(
+                err.contains("is not the link baller made for tool; leaving it in place"),
+                "{}",
+                err
+            );
+        }
+    }
+}
+
+#[test]
+fn test_the_orphan_sweep_keeps_a_users_file_at_a_system_orphans_name() {
+    // Default dir; same on Windows: a system package has no recorded binary,
+    // so nothing at its name is ever baller's to remove.
+    let sandbox = Sandbox::new("system_orphan_file");
+    let root = tree(&sandbox.cache().join("root-tree"), "app", "app");
+    sandbox.seed_archive("app", &root, true);
+    sandbox.seed("sysdep", "1.0.0", "system", "apt", "", false);
+    let own = users_file(&sandbox.default_dir(), "sysdep");
+
+    let out = sandbox.run(&["--json", "--yes", "eject", "app"]);
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    let value = document(&out);
+    // The sweep itself is unchanged: the system orphan's row is dropped.
+    assert_eq!(value["orphans_removed"], serde_json::json!(["sysdep"]));
+    assert_eq!(links_left(&value), Vec::<String>::new());
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), "the user's own");
+}
+
+#[test]
+fn test_eject_keeps_a_foreign_entry_in_the_custom_dir_and_lists_it() {
+    // Custom dir. Unix: a symlink to another program; Windows: a copy whose
+    // bytes differ from the recorded binary. Both stay and are listed.
+    let sandbox = Sandbox::new("custom_foreign");
+    let recorded = tree(&sandbox.cache().join("tool-1.0.0"), "tool", "binary");
+    sandbox.seed_archive("tool", &recorded, true);
+    let custom = sandbox.custom_dir();
+    expose_foreign(&custom, "tool");
+    sandbox.set_link_dir("tool", &custom);
+
+    let out = sandbox.run(&["--json", "--yes", "eject", "tool"]);
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        links_left(&document(&out)),
+        vec![recorded_link(&custom, "tool")]
+    );
+    assert!(occupied(&exposed_in(&custom, "tool")), "it must be kept");
+    assert_eq!(sandbox.row("tool"), None);
+    assert!(!recorded.exists(), "the tree still goes");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_eject_removes_a_dangling_link_it_made() {
+    // Custom dir. Unix only: a Windows copy cannot dangle.
+    let sandbox = Sandbox::new("dangling");
+    let gone = sandbox.cache().join("tool-1.0.0");
+    sandbox.seed_archive("tool", &gone, true);
+    let custom = sandbox.custom_dir();
+    expose_in(&custom, "tool", &gone.join("tool"));
+    sandbox.set_link_dir("tool", &custom);
+    assert!(
+        !exposed_in(&custom, "tool").exists(),
+        "precondition: dangling"
+    );
+
+    let out = sandbox.run(&["--json", "--yes", "eject", "tool"]);
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(links_left(&document(&out)), Vec::<String>::new());
+    assert!(!occupied(&exposed_in(&custom, "tool")));
+}
+
+#[test]
+fn test_keep_bin_keeps_a_custom_dir_link() {
+    // Custom dir; same on Windows (the copy is kept).
+    let sandbox = Sandbox::new("keep_bin_custom");
+    let recorded = tree(&sandbox.cache().join("tool-1.0.0"), "tool", "marker-bytes");
+    sandbox.seed_archive("tool", &recorded, true);
+    let custom = sandbox.custom_dir();
+    expose_in(&custom, "tool", &recorded.join("tool"));
+    sandbox.set_link_dir("tool", &custom);
+
+    let out = sandbox.run(&["--json", "--yes", "eject", "--keep-bin", "tool"]);
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(links_left(&document(&out)), Vec::<String>::new());
+    assert_eq!(
+        std::fs::read_to_string(exposed_in(&custom, "tool")).unwrap(),
+        "marker-bytes"
+    );
+    assert_eq!(sandbox.row("tool"), None);
+}
+
+#[test]
+fn test_the_orphan_sweep_unlinks_an_orphan_in_its_custom_dir() {
+    // Custom dir; Windows: the orphan's copy matches its binary, so it goes.
+    let sandbox = Sandbox::new("orphan_custom");
+    let root = tree(&sandbox.cache().join("root-tree"), "app", "app");
+    let orphan = tree(&sandbox.cache().join("orphan-tree"), "libdep", "libdep");
+    sandbox.seed_archive("app", &root, true);
+    sandbox.seed_archive("libdep", &orphan, false);
+    let custom = sandbox.custom_dir();
+    expose_in(&custom, "libdep", &orphan.join("libdep"));
+    sandbox.set_link_dir("libdep", &custom);
+    let own = users_file(&sandbox.default_dir(), "libdep");
+
+    let out = sandbox.run(&["--json", "--yes", "eject", "app"]);
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    let value = document(&out);
+    assert_eq!(value["orphans_removed"], serde_json::json!(["libdep"]));
+    assert_eq!(links_left(&value), Vec::<String>::new());
+    assert!(!occupied(&exposed_in(&custom, "libdep")));
+    assert!(!orphan.exists());
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), "the user's own");
+}
+
+#[test]
+fn test_the_orphan_sweep_keeps_a_foreign_entry_and_lists_it() {
+    // Custom dir. Unix: a symlink to another program; Windows: different
+    // bytes. The orphan's tree and row still go.
+    let sandbox = Sandbox::new("orphan_foreign");
+    let root = tree(&sandbox.cache().join("root-tree"), "app", "app");
+    let orphan = tree(&sandbox.cache().join("orphan-tree"), "libdep", "libdep");
+    sandbox.seed_archive("app", &root, true);
+    sandbox.seed_archive("libdep", &orphan, false);
+    let custom = sandbox.custom_dir();
+    expose_foreign(&custom, "libdep");
+    sandbox.set_link_dir("libdep", &custom);
+
+    let out = sandbox.run(&["--json", "--yes", "eject", "app"]);
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    let value = document(&out);
+    assert_eq!(value["orphans_removed"], serde_json::json!(["libdep"]));
+    assert_eq!(links_left(&value), vec![recorded_link(&custom, "libdep")]);
+    assert!(occupied(&exposed_in(&custom, "libdep")));
+    assert_eq!(sandbox.row("libdep"), None);
+    assert!(!orphan.exists());
 }

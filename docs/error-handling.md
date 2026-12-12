@@ -63,19 +63,22 @@ command at startup with a single `InvalidConfig` error naming the step:
 | Open the file | `failed to open database at <path>` |
 | Apply pragmas | `failed to set pragmas` (a file that is not a SQLite database fails here) |
 | Create missing tables | `failed to create schema` |
-| Migrate the schema | `failed to inspect installed_packages schema for <column> column` or `failed to migrate installed_packages: could not add <column> column`, where `<column>` is `user_installed` or `advisory` |
+| Migrate the schema | `failed to inspect installed_packages schema for <column> column` or `failed to migrate installed_packages: could not add <column> column`, where `<column>` is `user_installed`, `advisory` or `link_dir` |
 
-Two migrations run at that step, each independent and each reported by its own
-name. `migrate_user_installed` adds the `user_installed` column to databases
+Three migrations run at that step, each independent and each reported by its
+own name. `migrate_user_installed` adds the `user_installed` column to databases
 created before it existed. `migrate_advisory` adds the `advisory` column to
 databases created before Referee existed; existing rows migrate to NULL, which
-reads as "declared nothing" rather than an empty declaration. A healthy database
-is migrated silently by both, and each is idempotent.
+reads as "declared nothing" rather than an empty declaration. `migrate_link_dir`
+adds the `link_dir` column, the directory a package's binary was linked into;
+existing rows migrate to NULL, which reads as the platform default — where every
+link was made unless `build --install-dir` said otherwise. A healthy database
+is migrated silently by all three, and each is idempotent.
 
 A database that gets past startup is fully migrated, so a later `query error`
-from an unrelated command — `no such column: user_installed` or
-`no such column: advisory` — points at a real defect, not at a migration that
-silently did not happen.
+from an unrelated command — `no such column: user_installed`,
+`no such column: advisory` or `no such column: link_dir` — points at a real
+defect, not at a migration that silently did not happen.
 
 ## GitHub Source Asset Errors
 
@@ -249,7 +252,7 @@ Per command:
 | Command | On `NoBinaryFound` or `PlatformMismatch` |
 |---------|--------------------|
 | `draft` | The package is not linked and not recorded. Packages installed earlier in the same run stay installed |
-| `build` | Nothing is linked (neither the platform default nor `--install-dir`) and no row is written, so the manifest can be fixed and rebuilt |
+| `build` | Nothing is linked (neither the platform default nor `--install-dir`) and no row is written, so the manifest can be fixed and rebuilt. A `--force` rebuild keeps the previous install's link and row; for the same version the extraction has already replaced the previous tree, so until a build succeeds that link dangles on Linux, and on Windows a copy outside the default directory can no longer be recognised (eject leaves it, in `links_left`) |
 | `substitute` | Fails **before** the old package is ejected, so the roster keeps the working package rather than losing it for an unusable replacement |
 | `update` | The upgrade aborts and is rolled back. `update` prunes the old extract directory only **after** the new release is linked and recorded, so the old version keeps its link, roster entry and files and is still runnable |
 
@@ -281,6 +284,42 @@ files owned by another user); that is a warning naming the leftover, and the
 command completes, because the recorded path is already gone and nothing links
 into what is left. Read-only directories, which archives can carry and which
 used to stop a deletion halfway, are made writable first.
+
+### Links baller did not make
+
+`eject` (and its orphan sweep), `substitute` removing the old package, and a
+`build --force` that moves a link to a new `--install-dir` remove a link only
+in the directory the roster recorded, and only if baller made it: on Linux a
+symlink to the recorded binary, on Windows a copy in the default directory or
+a byte-identical copy elsewhere. Anything else at that path — the user's own
+file, a symlink to another program, a directory, or an entry that cannot be
+inspected — is not an error. It is left in place with a warning on stderr:
+
+```
+/home/me/.local/bin/rg is not the link baller made for rg; leaving it in place
+```
+
+and the command carries on: the package is still ejected, substituted or
+rebuilt. Warnings are hidden by `-q`/`--json`, so `eject --json` lists every
+such path in `links_left` (`[]` when there are none). A link that is baller's
+but cannot be removed is an error (`could not remove link <path>: …`); after
+`build` has already recorded the new install it is a warning instead (`could
+not remove the old link for <name>`).
+
+Some links baller made read as foreign, and are left for the user to delete by
+hand:
+- A link made with `build --install-dir` by a baller that did not yet record
+  the directory: its row reads as the platform default, so the custom-directory
+  link is never looked at.
+- On Windows, any copy outside the default directory whose recorded binary is
+  missing or no longer the same. The copy is a plain file, recognised only by
+  comparing its bytes with the binary inside the package's tree, so it reads
+  as foreign after `sweep --all` (which clears every extracted tree while the
+  roster rows stay), after a Cargo project is rebuilt outside baller (which
+  rewrites the recorded binary), and on a retry after an eject that removed the
+  tree but could not remove the copy (a running `.exe`). On Linux the same
+  cases still find baller's symlink, which names the recorded binary whether
+  or not it is still there.
 
 ## Referee Errors
 
@@ -324,7 +363,8 @@ error is returned:
   its extract dir and cached archive are deleted.
 - A package that was already installed (a `draft --force` reinstall, a
   dependency `substitute` re-fetched, the package `update` was upgrading) gets
-  its previous roster row, dependency rows and link back. Its `installed_at`
+  its previous roster row, dependency rows and link back, in the directory its
+  row records; the link this run made is removed wherever it was made. Its `installed_at`
   is the one thing reset, to the time of the rollback.
 
 A warning names the packages rolled back (`Rolled back undid this run's changes
@@ -371,7 +411,9 @@ orphaned if:
 
 Orphaned packages are removed with a warning message: their recorded extract
 directory, symlink and database entry, in that order (with `--keep-bin`, only
-the database entry). A database error while checking whether a package is
+the database entry). The symlink is the one in the orphan's recorded link
+directory, and only if baller made it; anything else there is kept and listed
+in `links_left` (see [Links baller did not make](#links-baller-did-not-make)). A database error while checking whether a package is
 still needed, or a failure removing any of the three, fails the eject instead
 of being swallowed, and the orphan is not reported as removed.
 

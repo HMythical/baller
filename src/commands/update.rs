@@ -13,7 +13,7 @@ use crate::core::hooks::{run_hook, HookType};
 use crate::core::package::{Package, PackageSource};
 use crate::core::registry::{ensure_installable, RegistrySource};
 use crate::error::error::BallError;
-use crate::platform::common::PlatformManager;
+use crate::platform::common::{recorded_dir, PlatformManager};
 use crate::security::ranges::parse_advisory_version;
 use crate::utils::output::print_json;
 
@@ -153,7 +153,7 @@ pub fn execute_update(ctx: &AppContext, opts: &UpdateOptions) -> Result<(), Ball
                 // new release is noted in `session`, so a failure anywhere in
                 // between unwinds the new dependencies and puts the old
                 // release's link and roster row back (#59).
-                let mut session = Session::default();
+                let mut session = Session::new(ctx);
                 let new_downloaded =
                     match install_update(ctx, pkg, &remote_pkg, &missing_deps, &mut session) {
                         Ok(downloaded) => downloaded,
@@ -310,11 +310,19 @@ fn install_update(
         };
         let bin_path_str = Some(binary_path.to_string_lossy().to_string());
 
-        ActiveManager::create_symlink(&binary_path, &dep.name)?;
-        session.linked();
+        let link_dir = session.link_dir()?;
+        ActiveManager::create_symlink_in(&link_dir, &binary_path, &dep.name)?;
+        session.linked(&link_dir);
+        let link_dir = recorded_dir(&link_dir)?;
 
-        ctx.db
-            .insert_package(dep, &install_path, bin_path_str.as_deref(), None, false)?;
+        ctx.db.insert_package(
+            dep,
+            &install_path,
+            bin_path_str.as_deref(),
+            Some(&link_dir),
+            None,
+            false,
+        )?;
         session.recorded();
     }
 
@@ -362,8 +370,12 @@ fn install_update(
         None => return Err(ctx.downloader.no_binary_error(remote_pkg, &downloaded)),
     };
 
-    ActiveManager::create_symlink(&binary_path, &remote_pkg.name)?;
-    session.linked();
+    // Relinked where the roster says the old release is linked, so a
+    // package built with `--install-dir` stays there (#51).
+    let link_dir = session.link_dir()?;
+    ActiveManager::create_symlink_in(&link_dir, &binary_path, &remote_pkg.name)?;
+    session.linked(&link_dir);
+    let link_dir = recorded_dir(&link_dir)?;
 
     let install_path = downloaded.extract_dir.to_string_lossy().to_string();
     let bin_path_str = Some(binary_path.to_string_lossy().to_string());
@@ -372,6 +384,7 @@ fn install_update(
         remote_pkg,
         &install_path,
         bin_path_str.as_deref(),
+        Some(&link_dir),
         None,
         true,
     )?;

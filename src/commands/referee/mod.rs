@@ -420,6 +420,7 @@ mod tests {
             user_installed: true,
             install_path: "/cache/tool-1.2.3".to_string(),
             bin_path: None,
+            link_dir: None,
             manifest_path: None,
             installed_at: String::new(),
             advisory: None,

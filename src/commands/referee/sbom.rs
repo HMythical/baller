@@ -163,6 +163,7 @@ mod tests {
             user_installed: true,
             install_path: String::new(),
             bin_path: None,
+            link_dir: None,
             manifest_path: None,
             installed_at: String::new(),
             advisory: None,

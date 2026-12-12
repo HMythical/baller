@@ -1,13 +1,21 @@
 use colored::Colorize;
 use serde_json::json;
+use std::path::{Path, PathBuf};
 
 use crate::commands::update::{is_distro_versioned, is_newer_release};
 use crate::context::AppContext;
 use crate::core::db::InstalledPackage;
 use crate::core::registry::RegistrySource;
 use crate::error::error::BallError;
+use crate::platform::common::PlatformManager;
 use crate::utils::fs::truncate_str;
 use crate::utils::output::print_json;
+
+#[cfg(target_os = "linux")]
+use crate::platform::linux::LinuxManager as ActiveManager;
+
+#[cfg(target_os = "windows")]
+use crate::platform::windows::WindowsManager as ActiveManager;
 
 pub struct RosterOptions {
     pub frozen: bool,
@@ -143,7 +151,7 @@ fn show_detail(ctx: &AppContext, pkg: &InstalledPackage) -> Result<(), BallError
     }
 
     println!("\n{} - {}", "Roster".cyan(), pkg.name.cyan().bold());
-    print_detail_fields(pkg);
+    print_detail_fields(pkg, ctx.default_link_dir().ok().as_deref());
 
     let deps = ctx.db.get_dependencies(&pkg.name)?;
     if !deps.is_empty() {
@@ -159,7 +167,7 @@ fn show_detail(ctx: &AppContext, pkg: &InstalledPackage) -> Result<(), BallError
 /// The detail view reused by `--verbose` in list mode
 fn print_detail_block(ctx: &AppContext, pkg: &InstalledPackage) -> Result<(), BallError> {
     println!("  {} {}", "•".cyan(), pkg.name.cyan().bold());
-    print_detail_fields(pkg);
+    print_detail_fields(pkg, ctx.default_link_dir().ok().as_deref());
 
     let deps = ctx.db.get_dependencies(&pkg.name)?;
     if !deps.is_empty() {
@@ -172,7 +180,9 @@ fn print_detail_block(ctx: &AppContext, pkg: &InstalledPackage) -> Result<(), Ba
     Ok(())
 }
 
-fn print_detail_fields(pkg: &InstalledPackage) {
+/// `default_dir` is the default link directory, where a legacy row's link is
+/// assumed to be; `None` when it cannot be resolved.
+fn print_detail_fields(pkg: &InstalledPackage, default_dir: Option<&Path>) {
     println!("  {} {}", "Version:".yellow(), pkg.version);
     println!("  {} {}", "Source:".yellow(), pkg.source);
     if let Some(detail) = &pkg.source_detail {
@@ -198,6 +208,31 @@ fn print_detail_fields(pkg: &InstalledPackage) {
     if let Some(bp) = &pkg.bin_path {
         println!("  {} {}", "Binary:".yellow(), bp);
     }
+    if let Some(linked_as) = linked_as(pkg, default_dir) {
+        println!("  {} {}", "Linked As:".yellow(), linked_as);
+    }
+}
+
+/// Where `pkg`'s binary is exposed, for the detail view: the link path in its
+/// recorded directory, or — for a row recorded before baller kept track — in
+/// the default directory, saying so. `None` when baller linked nothing.
+fn linked_as(pkg: &InstalledPackage, default_dir: Option<&Path>) -> Option<String> {
+    if pkg.bin_path.as_deref().is_none_or(str::is_empty) {
+        return None;
+    }
+    let (dir, note) = match (&pkg.link_dir, default_dir) {
+        (Some(dir), _) => (PathBuf::from(dir), ""),
+        (None, Some(default_dir)) => (
+            default_dir.to_path_buf(),
+            " (not recorded; platform default assumed)",
+        ),
+        (None, None) => return None,
+    };
+    Some(format!(
+        "{}{}",
+        ActiveManager::link_path(&dir, &pkg.name).display(),
+        note
+    ))
 }
 
 /// `--outdated`: compare installed versions against the registries
@@ -342,6 +377,67 @@ mod tests {
             Err(BallError::InvalidConfig(msg)) => assert!(msg.contains("disk I/O error")),
             other => panic!("expected the lookup error back, got {:?}", other),
         }
+    }
+
+    fn row(bin_path: Option<&str>, link_dir: Option<&str>) -> InstalledPackage {
+        InstalledPackage {
+            name: "tool".to_string(),
+            version: "1.0.0".to_string(),
+            source: "github".to_string(),
+            source_detail: None,
+            description: None,
+            author: None,
+            repository: None,
+            download_url: None,
+            sha256: None,
+            frozen: false,
+            user_installed: true,
+            install_path: String::new(),
+            bin_path: bin_path.map(str::to_string),
+            link_dir: link_dir.map(str::to_string),
+            manifest_path: None,
+            installed_at: String::new(),
+            advisory: None,
+            dependencies: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_linked_as_shows_the_recorded_link_path() {
+        let custom = std::env::temp_dir().join("custom-bin");
+        let pkg = row(Some("/tree/tool"), Some(&custom.to_string_lossy()));
+        let shown = linked_as(&pkg, None).unwrap();
+        assert_eq!(
+            shown,
+            ActiveManager::link_path(&custom, "tool")
+                .display()
+                .to_string()
+        );
+    }
+
+    #[test]
+    fn test_linked_as_marks_a_legacy_row_as_assumed() {
+        let default_dir = std::env::temp_dir().join("default-bin");
+        let pkg = row(Some("/tree/tool"), None);
+        let shown = linked_as(&pkg, Some(&default_dir)).unwrap();
+        assert!(
+            shown.starts_with(
+                &ActiveManager::link_path(&default_dir, "tool")
+                    .display()
+                    .to_string()
+            ),
+            "{}",
+            shown
+        );
+        assert!(shown.ends_with("(not recorded; platform default assumed)"));
+        assert_eq!(linked_as(&pkg, None), None);
+    }
+
+    #[test]
+    fn test_linked_as_is_absent_without_a_binary() {
+        let default_dir = std::env::temp_dir().join("default-bin");
+        assert_eq!(linked_as(&row(None, None), Some(&default_dir)), None);
+        assert_eq!(linked_as(&row(Some(""), None), Some(&default_dir)), None);
     }
 
     #[test]

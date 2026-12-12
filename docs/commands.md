@@ -73,7 +73,7 @@ checks. See [referee.md](referee.md).
 | `--source <S>` | Resolve from one registry (`github`, `baller`, `chocolatey`, `system`, `cargo`) instead of the configured chain. `system` is Linux-only and `chocolatey` is Windows-only — either one on the other platform fails before anything is fetched; `cargo` needs a cargo toolchain on `PATH` |
 | `--no-deps` | Install the root package alone |
 | `--dry-run` | Print the resolved plan (every package, version, source and action) and change nothing. A package in the plan that this host cannot install (a Windows-only source on Linux, say) fails the dry run too |
-| `--force`, `-f` | Reinstall even when the package is already on the roster (without it, installed packages are skipped) |
+| `--force`, `-f` | Reinstall even when the package is already on the roster (without it, installed packages are skipped). The reinstall is linked into the directory its roster entry records, so a package built with `--install-dir` stays there |
 
 `--version` and `--source` combine: `--source github --version 14.1.0` pins
 against GitHub alone. Dependencies still resolve through the normal chain.
@@ -187,6 +187,25 @@ baller eject <package_name> [-f] [--purge] [--no-orphans] [--keep-bin]
 Removes a package's extract directory and binary symlink, runs hooks, deletes
 its database record, and removes any orphaned dependencies.
 
+The link removed is the one in the directory the roster recorded when the
+package was linked (`link_dir`: the platform default, or the `--install-dir` a
+`build` was given), and only if BALLER made it. On Linux that means a symlink
+pointing at the recorded binary — a dangling one included; on Windows a copy in
+the default directory (`%LOCALAPPDATA%\baller\bin`, which is BALLER's own), or
+elsewhere a copy whose bytes match the recorded binary. Anything else at that
+path — a file of your own, a symlink to another program, a directory — is left
+in place with a warning (`<path> is not the link baller made for <name>;
+leaving it in place`), and the eject still succeeds; `--json`'s `links_left`
+lists every such path, the named package's and its orphans', and is `[]` when
+there are none. A row recorded before BALLER kept track of the directory is
+treated as linked in the platform default, so a link an older BALLER made with
+`build --install-dir` is not found: remove it by hand. On Windows the copy is
+compared with the recorded binary inside the tree, so it is probed before the
+tree is removed. A copy outside the default directory whose recorded binary is
+gone or different — after `sweep --all`, after the project was rebuilt outside
+BALLER, or on a retry after an eject that failed once the tree was gone — is
+found foreign: delete it by hand (see `docs/error-handling.md`).
+
 The extract directory removed is the one recorded on the roster when the
 package was installed (`install_path`), never a path rebuilt from the
 package's name and version. It is removed only when it lives under the cache
@@ -194,7 +213,8 @@ directory (`~/.baller/cache/`); a recorded path outside the cache is left in
 place with a warning (hidden by `-q`/`--json`, whose document still reports
 `"status": "ejected"`), and one that is already gone is skipped.
 
-The order is fixed: extract directory, then link, then database record. The
+The order is fixed: extract directory, then link, then database record (the
+link is probed first, before anything is removed). The
 directory is first moved aside to a hidden sibling name
 (`.<dir>.removing-<pid>-<n>`) in one atomic rename, then deleted. If it cannot
 be moved aside — the path is not a directory, its parent cannot be written,
@@ -212,7 +232,10 @@ When ejecting a package, BALLER checks for orphaned dependencies — packages
 installed as transitive dependencies that are no longer required by any other
 installed package. Orphans are automatically removed: their extract directory,
 link and database record, in that order (with `--keep-bin`, only the database
-record). A failure removing an orphan, or checking whether it is still needed,
+record). Each orphan's link is held to the same rule as the
+package's own: removed in its recorded directory only if BALLER made it, and
+otherwise left in place and listed in `links_left`. A failure removing an
+orphan, or checking whether it is still needed,
 fails the eject instead of being skipped. That happens after the named package
 itself is already removed, so the eject reports the error and stops: `--purge`
 and the post-eject hook do not run, and orphans removed before the failure are
@@ -241,7 +264,7 @@ failure is printed as a warning and the eject still succeeds.
 | `--force`, `-f` | Eject even when the package is frozen |
 | `--purge` | Also delete the cached download archive, not just the extracted directory. With `--keep-bin` the extracted directory stays |
 | `--no-orphans` | Leave orphaned dependencies installed |
-| `--keep-bin` | Drop the roster entry but leave the linked binary and its extract directory in place, so a kept Unix symlink still resolves (Windows keeps its copied `.exe`). Orphans removed alongside keep their files too; only their roster entries go |
+| `--keep-bin` | Drop the roster entry but leave the linked binary and its extract directory in place, so a kept Unix symlink still resolves (Windows keeps its copied `.exe`), in whichever directory it was linked. Orphans removed alongside keep their files too; only their roster entries go |
 
 **Example:**
 ```
@@ -309,7 +332,17 @@ Roster - ripgrep
   Frozen:     no
   Install Path: ~/.baller/cache/ripgrep-14.1.0
   Binary:     ~/.baller/cache/ripgrep-14.1.0/rg
+  Linked As:  /home/me/.local/bin/ripgrep
 ```
+
+`Linked As:` is where the binary is exposed: the link path in the directory
+recorded when it was linked, canonical (symlinks in it resolved; on Windows a
+plain drive path such as `C:\Users\me\bin`, not the `\\?\` form, unless the
+directory can only be reached that way). A row recorded before BALLER kept
+track of the directory shows the platform default followed by `(not recorded;
+platform default assumed)`, and a package BALLER linked nothing for (a system
+or cargo package) has no such line. `--json` carries the recorded directory as
+`link_dir`, `null` when it was not recorded.
 
 ---
 
@@ -386,6 +419,15 @@ replacement back: packages it installed fresh are removed, and dependencies you
 already had (which `substitute` re-fetches) go back to the version they were
 at. If the old package's roster entry cannot be removed, its link is put back
 too, so it comes out of a failed substitution exactly as it went in.
+
+The replacement takes the old package's place, link directory included: when
+the new root package has no roster entry of its own, it is linked into the
+directory the old package is linked in — the `--install-dir` it was built
+with, say — even with `--keep-old`. A replacement that is already on the
+roster, and every dependency, stays in the directory its own entry records
+(or the platform default). The old package's link is removed from its
+recorded directory only if BALLER made it; anything else there is left with
+a warning.
 
 **Example:**
 ```
@@ -469,6 +511,9 @@ not just strict semver. Falls back to string comparison when both versions
 cannot be parsed.
 
 New dependencies introduced by the updated version are automatically installed.
+The new version is linked into the directory the old one's roster entry
+records — the `--install-dir` it was built with, or the platform default — so
+an update never moves a link; new dependencies go to the platform default.
 The old version's extract directory — the one recorded on the roster
 (`install_path`), not a path rebuilt from its name and version — is pruned only
 once the new version is linked and recorded. If anything fails before that — a
@@ -528,7 +573,7 @@ see [Build a Rust project from source](#build-a-rust-project-from-source).
 |------|-------------|
 | `--dry-run` | Parse and validate the manifest, resolve a missing `download_url`, run Referee's advisory gate, print the plan (including any block it would hit), and stop before any download. A manifest without `download_url` therefore makes a registry call and an advisory call |
 | `--no-deps` | Ignore the manifest's declared dependencies, so none are recorded |
-| `--install-dir <DIR>` | Link the binary into this directory instead of the platform default |
+| `--install-dir <DIR>` | Link the binary into this directory instead of the platform default. The directory is remembered (made absolute against the current directory, then recorded canonical), so `update`, `eject`, `draft --force`, `substitute` and later rebuilds use it too |
 | `--force`, `-f` | Build over a package that is already on the roster (otherwise that is an error) |
 | `--source <S>` | Override the manifest's source (including any `[source.<os>]` table) before resolving. Clears any manifest `download_url` so the new source is actually consulted. `github` needs a github.com `repository` URL in the manifest; `system` is Linux-only; `chocolatey` is Windows-only; `cargo` needs a cargo toolchain on `PATH` |
 
@@ -563,9 +608,29 @@ The pipeline mirrors `draft`:
    `NoBinaryFound`, and a binary built for another platform (a PE `.exe` on
    Linux) fails with `PlatformMismatch`. Either way nothing is linked and
    nothing is on the roster.
-7. Link the binary (symlink on Linux, `.exe` copy on Windows).
-8. Record the package in the database with `manifest_path` set and
-   `user_installed = true`, then run the `post_install` hook.
+7. Link the binary (symlink on Linux, `.exe` copy on Windows) into the link
+   directory: `--install-dir` if given, else the directory the package's
+   roster entry already records (a `--force` rebuild stays where it was), else
+   the platform default.
+8. Record the package in the database with `manifest_path` set,
+   `user_installed = true` and the link directory, then run the
+   `post_install` hook.
+
+Only `--install-dir` moves a link. When a `--force` rebuild names a directory
+other than the recorded one, the old link is removed once the new one is
+linked and recorded — if BALLER made it, and if it is still the same entry it
+was before the build; anything else is left with a warning. Directories are
+compared after resolving symlinks and `..`, so `sub/../bin` and `bin` are the
+same place and the link just made is kept. A relative `--install-dir` is
+resolved against the current directory before anything is fetched; one that
+cannot be resolved, or an empty one, fails there.
+
+`--dry-run` reports that same link directory: the `Install dir:` line, and
+`install_dir` in `--json`, which is a path (the platform default included).
+A dry run links nothing, so when the platform default cannot be resolved
+(`HOME` unset) it reports `the platform default` instead of failing. A system
+or cargo package is installed by its own tool and never linked: its dry run
+prints no `Install dir:` line and reports `install_dir` as `null`.
 
 ```
 $ baller build ./mytool
@@ -601,10 +666,15 @@ When `<path>` is a directory with no `baller.toml`/`baller.json` but with a
    `target/release` tree, whose tens of thousands of build files would exhaust
    the scan budget. A block leaves the binary where cargo put it and links
    nothing.
-6. Link it into the platform default bin directory — `~/.local/bin` on Linux,
-   `%LOCALAPPDATA%\baller\bin` on Windows — or into `--install-dir`.
+6. Link it into `--install-dir`, else the directory the package's roster
+   entry already records, else the platform default bin directory —
+   `~/.local/bin` on Linux, `%LOCALAPPDATA%\baller\bin` on Windows. A `--force`
+   rebuild into another directory probes the old link before compiling, since
+   on Windows the probe compares the old copy with the binary the compile
+   overwrites.
 7. Record the package with `source = cargo`, `manifest_path` set to the
-   `Cargo.toml` and `user_installed = true`, then run the `post_install` hook.
+   `Cargo.toml`, `user_installed = true` and the link directory, then run the
+   `post_install` hook.
 
 ```
 $ baller build ./mytool

@@ -89,7 +89,9 @@ Holds all user-configurable paths (`install_dir`, `db_path`, `cache_dir`, `hooks
 
 ### AppContext
 Lifetime container for all shared services. Created once at startup, passed by reference
-to every command function and sub-operation.
+to every command function and sub-operation. `AppContext::default_link_dir()` is the
+platform's default link directory (`PlatformManager::get_install_dir`), the one place
+commands read it from.
 
 ### Package
 The universal package metadata struct used across the entire system:
@@ -110,13 +112,45 @@ downloader defaults to SHA-256 hex verification.
 ## Platform Abstraction
 
 The `PlatformManager` trait in `platform/common.rs` defines:
-- `get_install_dir()` — where binaries go (`~/.local/bin` on Linux)
+- `get_install_dir()` — the default link directory (`~/.local/bin` on Linux,
+  `%LOCALAPPDATA%\baller\bin` on Windows)
 - `get_config_dir()` — where baller stores data (`~/.baller`)
-- `create_symlink(source, name)` — expose a binary in the install dir
-- `remove_symlink(name)` — remove a binary from the install dir
+- `link_path(dir, name)` — the path `name` is exposed at in `dir` (`.exe`
+  appended once on Windows)
+- `create_symlink_in(dir, source, name)` — expose a binary in `dir`: a symlink
+  on Linux, a copy on Windows
+- `probe_link(dir, name, bin_path, trusted_dir)` — what is at `name`'s link
+  path in `dir`, as an `ExposedLink`: `Absent`, `Owned` (the link baller made
+  for the recorded `bin_path`) or `Foreign` (anything else)
+
+There is no "remove the link" on the trait: removal goes through
+`release_link(name, &ExposedLink)`, which deletes only an `Owned` entry and
+warns about a `Foreign` one, so nothing is *unlinked* without being probed
+(or, in rollback, made by this run). Linking is not probed:
+`create_symlink_in` still replaces whatever is at the link path, now in the
+recorded directory for a relink. Linux owns a symlink whose target is exactly
+the recorded binary, dangling or not. Windows owns any file in `trusted_dir`
+(the default directory, baller's own) and, elsewhere, only a copy whose bytes
+match the recorded binary; directories and symlinks are never owned. An entry
+that cannot be inspected (a permission error, say) is `Foreign`; a missing
+one, or a missing directory, is `Absent`.
+
+Every row baller links records the directory in the `link_dir` column of
+`installed_packages`, canonical (`fs::canonicalize`, so a `\\?\` path on
+Windows), after the link is made. `InstalledPackage::linked_dir(default)` reads
+it back — `NULL` (a row from before the column) means the platform default —
+and `InstalledPackage::exposed_link(default)` probes it. Relinks are sticky:
+`update`, `draft --force`, `substitute` and a rebuild without `--install-dir`
+link where the row records (`rollback::Session::link_dir`); only
+`build --install-dir` moves a link. Directories are compared canonically
+(`same_dir`).
 
 Each OS implements the trait in its own module. The `ActiveManager` type alias
 resolves to the correct implementation at compile time via `cfg(target_os)`.
+Unit tests never touch the real default link directory: they pass scratch
+directories in, and default-directory behaviour is tested only by the
+integration tests in `tests/`, which run the binary with `HOME` and
+`LOCALAPPDATA` in a sandbox.
 
 ## Registry Fallback Chain
 
@@ -255,6 +289,10 @@ BALLER supports four installation paths, selected automatically based on
   an `Err` may follow a partial deletion. `eject` refuses System rows and Cargo rows with no recorded
   binary (`cargo install`), since BALLER has no tree or link of theirs to
   remove; a Cargo-project `build` row, whose link BALLER made, ejects normally.
+  `eject` and its orphan sweep probe the link (`exposed_link`) before the tree
+  goes — Windows compares the copy with the recorded binary inside it — then
+  remove the tree, then `release_link`, then the row; a `Foreign` entry is
+  left and listed in the JSON `links_left`.
   See
   [error-handling.md](error-handling.md#github-source-asset-errors) for how
   the GitHub asset is chosen.
@@ -292,7 +330,7 @@ phases:
   point, a block leaves zero symlinks, zero roster rows and an empty cache
   wherever in the plan the offending package sits.
 - **Phase B** (`Referee::screen_artifact`) runs after `download_and_extract`
-  and before `create_symlink`. A blocking finding calls
+  and before `create_symlink_in`. A blocking finding calls
   `Downloader::purge_download` — the cleanup `no_binary_error` also uses — so
   the extract directory and the cached archive are both removed. In `update`
   it runs before the old extract directory is pruned, leaving a rejected
@@ -322,7 +360,10 @@ new to the run is unlinked, taken off the roster and purged from the cache
 (extract dir and archive). A package the run found already installed — a
 `draft --force` reinstall, a dependency `substitute` re-fetched, `update`'s
 root — gets its snapshotted roster row and dependency rows written back and
-its link pointed at its old binary again. `update` prunes the old release's
+its link pointed at its old binary again, in the directory its row records.
+Each `Entry` keeps the directory this run linked into (`Entry.linked`); the
+link there is released without probing, since this run made it, and when the
+previous link lived elsewhere it is recreated there. `update` prunes the old release's
 extract dir only after the new one is linked and recorded, so that binary is
 still there to go back to on any earlier failure. A prune that cannot move
 the old tree aside rolls the committed update back the same way, with nothing

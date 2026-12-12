@@ -1,10 +1,10 @@
 use rusqlite::{params, Connection};
 use serde::Serialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::core::package::{Package, PackageSource};
 use crate::error::error::BallError;
-use crate::platform::common::PlatformManager;
+use crate::platform::common::{ExposedLink, PlatformManager};
 use crate::utils::fs::ensure_dir;
 
 #[cfg(target_os = "linux")]
@@ -31,6 +31,11 @@ pub struct InstalledPackage {
     pub user_installed: bool,
     pub install_path: String,
     pub bin_path: Option<String>,
+    /// The directory the binary was linked into, canonical, as recorded when
+    /// it was linked. `None` for a row baller linked nothing for, and for a
+    /// row recorded before the column existed, whose link — if it has one —
+    /// is in the platform default (see [`Self::linked_dir`]).
+    pub link_dir: Option<String>,
     #[allow(dead_code)]
     pub manifest_path: Option<String>,
     #[allow(dead_code)]
@@ -47,6 +52,36 @@ pub struct InstalledPackage {
 }
 
 impl InstalledPackage {
+    /// The directory baller linked this row's binary into: the recorded one,
+    /// or `default_dir` for a row recorded before `link_dir` existed, when
+    /// every link went to the platform default. `None` when baller linked
+    /// nothing for the row (no recorded binary: a system or `cargo install`
+    /// package).
+    pub fn linked_dir(&self, default_dir: &Path) -> Option<PathBuf> {
+        if self.bin_path.as_deref().is_none_or(str::is_empty) {
+            return None;
+        }
+        Some(match &self.link_dir {
+            Some(dir) => PathBuf::from(dir),
+            None => default_dir.to_path_buf(),
+        })
+    }
+
+    /// What sits at this row's link path now, and whether baller made it.
+    ///
+    /// `default_dir` is baller's own default link directory: where a legacy
+    /// row's link is looked for, and the directory Windows trusts outright.
+    /// Read-only, so it can run before the recorded tree is removed — Windows
+    /// compares the copy's bytes with the recorded binary inside that tree.
+    pub fn exposed_link(&self, default_dir: &Path) -> ExposedLink {
+        match (self.linked_dir(default_dir), self.bin_path.as_deref()) {
+            (Some(dir), Some(bin)) => {
+                ActiveManager::probe_link(&dir, &self.name, Path::new(bin), default_dir)
+            }
+            _ => ExposedLink::Absent,
+        }
+    }
+
     /// Rebuild the `Package` this roster row was recorded from.
     ///
     /// Lossy by design: the roster keeps what an install produced, not the
@@ -120,7 +155,8 @@ impl DbManager {
                 bin_path TEXT,
                 manifest_path TEXT,
                 installed_at TEXT NOT NULL DEFAULT (datetime('now')),
-                advisory TEXT
+                advisory TEXT,
+                link_dir TEXT
             );
 
             CREATE TABLE IF NOT EXISTS package_dependencies (
@@ -153,6 +189,7 @@ impl DbManager {
 
         Self::migrate_user_installed(&conn)?;
         Self::migrate_advisory(&conn)?;
+        Self::migrate_link_dir(&conn)?;
 
         Ok(Self { conn })
     }
@@ -237,11 +274,59 @@ impl DbManager {
         Ok(())
     }
 
+    /// Adds the `link_dir` column to an `installed_packages` table created before
+    /// baller recorded where it linked each binary (#51). Does nothing when the
+    /// column is already there, so it is safe on a fresh database and on every
+    /// later initialization.
+    ///
+    /// Existing rows get NULL, which reads as "linked into the platform default",
+    /// the only place a link could go before `build --install-dir` was recorded.
+    /// A link such a build made elsewhere cannot be found from a legacy row.
+    ///
+    /// Returns `Err(InvalidConfig)` when the schema cannot be inspected or the column
+    /// cannot be added, with a message naming which of the two failed.
+    fn migrate_link_dir(conn: &Connection) -> Result<(), BallError> {
+        let has_column: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('installed_packages') WHERE name='link_dir'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                BallError::InvalidConfig(format!(
+                    "failed to inspect installed_packages schema for link_dir column: {}",
+                    e
+                ))
+            })?;
+
+        if has_column == 0 {
+            conn.execute(
+                "ALTER TABLE installed_packages ADD COLUMN link_dir TEXT",
+                [],
+            )
+            .map_err(|e| {
+                BallError::InvalidConfig(format!(
+                    "failed to migrate installed_packages: could not add link_dir column: {}",
+                    e
+                ))
+            })?;
+        }
+
+        Ok(())
+    }
+
+    /// Record `pkg` on the roster, replacing any row of the same name.
+    ///
+    /// `link_dir` is the directory its binary was linked into, as
+    /// [`recorded_dir`](crate::platform::common::recorded_dir) returns it, or
+    /// `None` when baller linked nothing. It is a `&Path` so it cannot be
+    /// passed where one of the neighbouring `&str` paths belongs.
     pub fn insert_package(
         &self,
         pkg: &Package,
         install_path: &str,
         bin_path: Option<&str>,
+        link_dir: Option<&Path>,
         manifest_path: Option<&str>,
         user_installed: bool,
     ) -> Result<(), BallError> {
@@ -254,9 +339,11 @@ impl DbManager {
             .as_ref()
             .and_then(|declaration| serde_json::to_string(declaration).ok());
 
+        let link_dir = link_dir.map(|dir| dir.to_string_lossy().to_string());
+
         self.conn.execute(
-            "INSERT INTO installed_packages (name, version, source, source_detail, description, author, repository, download_url, sha256, user_installed, install_path, bin_path, manifest_path, advisory)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            "INSERT INTO installed_packages (name, version, source, source_detail, description, author, repository, download_url, sha256, user_installed, install_path, bin_path, manifest_path, advisory, link_dir)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(name) DO UPDATE SET
                  version=excluded.version,
                  source=excluded.source,
@@ -271,12 +358,13 @@ impl DbManager {
                  bin_path=excluded.bin_path,
                  manifest_path=excluded.manifest_path,
                  advisory=excluded.advisory,
+                 link_dir=excluded.link_dir,
                  installed_at=datetime('now')",
             params![
                 pkg.name, pkg.version, source, source_detail,
                 pkg.description, pkg.author, pkg.repository,
                 pkg.download_url, pkg.sha256, user_installed, install_path, bin_path, manifest_path,
-                advisory
+                advisory, link_dir
             ],
         ).map_err(|e| BallError::InvalidConfig(format!("failed to insert package '{}': {}", pkg.name, e)))?;
 
@@ -341,7 +429,7 @@ impl DbManager {
     pub fn get_package(&self, name: &str) -> Result<InstalledPackage, BallError> {
         let mut stmt = self.conn.prepare(
             "SELECT name, version, source, source_detail, description, author, repository,
-                    download_url, sha256, frozen, user_installed, install_path, bin_path, manifest_path, installed_at, advisory
+                    download_url, sha256, frozen, user_installed, install_path, bin_path, manifest_path, installed_at, advisory, link_dir
              FROM installed_packages WHERE name = ?1"
         ).map_err(|e| BallError::InvalidConfig(format!("query error: {}", e)))?;
 
@@ -364,6 +452,7 @@ impl DbManager {
                     manifest_path: row.get(13)?,
                     installed_at: row.get(14)?,
                     advisory: row.get(15)?,
+                    link_dir: row.get(16)?,
                     dependencies: Vec::new(),
                 })
             })
@@ -380,7 +469,7 @@ impl DbManager {
     pub fn list_packages(&self) -> Result<Vec<InstalledPackage>, BallError> {
         let mut stmt = self.conn.prepare(
             "SELECT name, version, source, source_detail, description, author, repository,
-                    download_url, sha256, frozen, user_installed, install_path, bin_path, manifest_path, installed_at, advisory
+                    download_url, sha256, frozen, user_installed, install_path, bin_path, manifest_path, installed_at, advisory, link_dir
              FROM installed_packages ORDER BY name"
         ).map_err(|e| BallError::InvalidConfig(format!("query error: {}", e)))?;
 
@@ -403,6 +492,7 @@ impl DbManager {
                     manifest_path: row.get(13)?,
                     installed_at: row.get(14)?,
                     advisory: row.get(15)?,
+                    link_dir: row.get(16)?,
                     dependencies: Vec::new(),
                 })
             })
@@ -418,7 +508,7 @@ impl DbManager {
         let pattern = format!("%{}%", query);
         let mut stmt = self.conn.prepare(
             "SELECT name, version, source, source_detail, description, author, repository,
-                    download_url, sha256, frozen, user_installed, install_path, bin_path, manifest_path, installed_at, advisory
+                    download_url, sha256, frozen, user_installed, install_path, bin_path, manifest_path, installed_at, advisory, link_dir
              FROM installed_packages WHERE name LIKE ?1 OR description LIKE ?1 ORDER BY name"
         ).map_err(|e| BallError::InvalidConfig(format!("query error: {}", e)))?;
 
@@ -441,6 +531,7 @@ impl DbManager {
                     manifest_path: row.get(13)?,
                     installed_at: row.get(14)?,
                     advisory: row.get(15)?,
+                    link_dir: row.get(16)?,
                     dependencies: Vec::new(),
                 })
             })
@@ -513,7 +604,7 @@ impl DbManager {
     pub fn list_frozen(&self) -> Result<Vec<InstalledPackage>, BallError> {
         let mut stmt = self.conn.prepare(
             "SELECT name, version, source, source_detail, description, author, repository,
-                    download_url, sha256, frozen, user_installed, install_path, bin_path, manifest_path, installed_at, advisory
+                    download_url, sha256, frozen, user_installed, install_path, bin_path, manifest_path, installed_at, advisory, link_dir
              FROM installed_packages WHERE frozen = 1 ORDER BY name"
         ).map_err(|e| BallError::InvalidConfig(format!("query error: {}", e)))?;
 
@@ -536,6 +627,7 @@ impl DbManager {
                     manifest_path: row.get(13)?,
                     installed_at: row.get(14)?,
                     advisory: row.get(15)?,
+                    link_dir: row.get(16)?,
                     dependencies: Vec::new(),
                 })
             })
@@ -1151,7 +1243,7 @@ mod tests {
             name: Some("declares".to_string()),
             aliases: vec!["CVE-2026-1".to_string()],
         });
-        db.insert_package(&pkg, "/install", None, None, true)
+        db.insert_package(&pkg, "/install", None, None, None, true)
             .unwrap();
 
         let row = db.get_package("declares").unwrap();
@@ -1175,8 +1267,15 @@ mod tests {
     fn test_a_package_without_a_declaration_stores_null() {
         let path = test_db_path();
         let db = init_db(&path);
-        db.insert_package(&make_pkg("plain", "1.0.0"), "/install", None, None, true)
-            .unwrap();
+        db.insert_package(
+            &make_pkg("plain", "1.0.0"),
+            "/install",
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
 
         let row = db.get_package("plain").unwrap();
         assert!(row.advisory.is_none());
@@ -1731,15 +1830,295 @@ mod tests {
         let conn = legacy_db(&path);
         drop(conn);
 
-        // A real pre-Referee database opens clean and ends up with both columns
+        // A real pre-Referee database opens clean and ends up with every column
         let db = DbManager::init_at_path(&path).unwrap();
         drop(db);
 
         let conn = Connection::open(&path).unwrap();
         assert_eq!(user_installed_columns(&conn), 1);
         assert_eq!(advisory_columns(&conn), 1);
+        assert_eq!(link_dir_columns(&conn), 1);
         drop(conn);
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn link_dir_columns(conn: &Connection) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('installed_packages') WHERE name='link_dir'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    /// A database written by a baller that did not record link directories:
+    /// every column but `link_dir`, and a row linked into the default dir.
+    fn pre_link_dir_db(path: &PathBuf) -> Connection {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE installed_packages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                version TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'github',
+                source_detail TEXT,
+                description TEXT,
+                author TEXT,
+                repository TEXT,
+                download_url TEXT,
+                sha256 TEXT,
+                frozen BOOLEAN NOT NULL DEFAULT 0,
+                user_installed BOOLEAN NOT NULL DEFAULT 1,
+                install_path TEXT NOT NULL,
+                bin_path TEXT,
+                manifest_path TEXT,
+                installed_at TEXT NOT NULL DEFAULT (datetime('now')),
+                advisory TEXT
+            );
+            INSERT INTO installed_packages (name, version, install_path, bin_path)
+                VALUES ('linked-pkg', '1.0.0', '/cache/linked-pkg-1.0.0',
+                        '/cache/linked-pkg-1.0.0/linked-pkg');",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn test_migrate_link_dir_adds_column_to_legacy_db() {
+        let path = test_db_path();
+        let conn = pre_link_dir_db(&path);
+        assert_eq!(link_dir_columns(&conn), 0);
+
+        DbManager::migrate_link_dir(&conn).unwrap();
+        assert_eq!(link_dir_columns(&conn), 1);
+
+        // NULL, not an empty string: "recorded before baller kept track",
+        // which reads as the platform default
+        let link_dir: Option<String> = conn
+            .query_row(
+                "SELECT link_dir FROM installed_packages WHERE name = 'linked-pkg'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(link_dir.is_none());
+
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_migrate_link_dir_is_idempotent() {
+        let path = test_db_path();
+        let conn = pre_link_dir_db(&path);
+
+        DbManager::migrate_link_dir(&conn).unwrap();
+        // The second call must see the column and skip the ALTER, not fail
+        // with "duplicate column name"
+        DbManager::migrate_link_dir(&conn).unwrap();
+        assert_eq!(link_dir_columns(&conn), 1);
+
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_a_pre_link_dir_database_opens_with_legacy_rows() {
+        let path = test_db_path();
+        drop(pre_link_dir_db(&path));
+
+        let db = init_db(&path);
+        let row = db.get_package("linked-pkg").unwrap();
+        assert_eq!(row.link_dir, None);
+        let default_dir = std::env::temp_dir()
+            .join("baller_test_db")
+            .join("default-bin");
+        assert_eq!(row.linked_dir(&default_dir), Some(default_dir.clone()));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_init_fails_when_link_dir_migration_fails() {
+        let path = test_db_path();
+        // Every earlier column is there, so the failure lands on link_dir
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE legacy_packages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                version TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'github',
+                frozen BOOLEAN NOT NULL DEFAULT 0,
+                user_installed BOOLEAN NOT NULL DEFAULT 1,
+                install_path TEXT NOT NULL,
+                installed_at TEXT NOT NULL DEFAULT (datetime('now')),
+                advisory TEXT
+            );
+            CREATE VIEW installed_packages AS SELECT * FROM legacy_packages;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let err = DbManager::init_at_path(&path)
+            .err()
+            .expect("init must fail on a database it could not migrate")
+            .to_string();
+        assert!(
+            err.contains("link_dir"),
+            "error should name the migration step: {}",
+            err
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_insert_round_trips_every_optional_path() {
+        let path = test_db_path();
+        let db = init_db(&path);
+        let link_dir = Path::new("/links/custom");
+        db.insert_package(
+            &make_pkg("paths", "1.0.0"),
+            "/install/path",
+            Some("/install/path/paths"),
+            Some(link_dir),
+            Some("/manifest/baller.toml"),
+            false,
+        )
+        .unwrap();
+
+        // Each optional path lands in its own column, in argument order
+        let row = db.get_package("paths").unwrap();
+        assert_eq!(row.install_path, "/install/path");
+        assert_eq!(row.bin_path.as_deref(), Some("/install/path/paths"));
+        assert_eq!(
+            row.link_dir.as_deref(),
+            Some(link_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(row.manifest_path.as_deref(), Some("/manifest/baller.toml"));
+        assert!(!row.user_installed);
+        assert_eq!(db.list_packages().unwrap()[0].link_dir, row.link_dir);
+        assert_eq!(
+            db.search_installed("paths").unwrap()[0].link_dir,
+            row.link_dir
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_insert_upsert_replaces_and_clears_the_link_dir() {
+        let path = test_db_path();
+        let db = init_db(&path);
+        let pkg = make_pkg("moved", "1.0.0");
+        db.insert_package(
+            &pkg,
+            "/p",
+            Some("/p/moved"),
+            Some(Path::new("/x")),
+            None,
+            true,
+        )
+        .unwrap();
+        db.insert_package(
+            &pkg,
+            "/p",
+            Some("/p/moved"),
+            Some(Path::new("/y")),
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            db.get_package("moved").unwrap().link_dir.as_deref(),
+            Some("/y")
+        );
+
+        // A reinstall that links nothing (a system package) records no dir
+        db.insert_package(&pkg, "", None, None, None, true).unwrap();
+        db.set_frozen("moved", true).unwrap();
+        assert_eq!(db.get_package("moved").unwrap().link_dir, None);
+        assert_eq!(db.list_frozen().unwrap()[0].link_dir, None);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_linked_dir_follows_the_recorded_binary() {
+        let path = test_db_path();
+        let db = init_db(&path);
+        let default_dir = Path::new("/default/bin");
+        let pkg = make_pkg("tool", "1.0.0");
+
+        db.insert_package(
+            &pkg,
+            "/t",
+            Some("/t/tool"),
+            Some(Path::new("/custom")),
+            None,
+            true,
+        )
+        .unwrap();
+        let row = db.get_package("tool").unwrap();
+        assert_eq!(row.linked_dir(default_dir), Some(PathBuf::from("/custom")));
+
+        // Legacy: a binary but no recorded dir means the default
+        db.insert_package(&pkg, "/t", Some("/t/tool"), None, None, true)
+            .unwrap();
+        let row = db.get_package("tool").unwrap();
+        assert_eq!(row.linked_dir(default_dir), Some(default_dir.to_path_buf()));
+
+        // No binary (or an empty one): baller linked nothing, wherever
+        for bin in [None, Some("")] {
+            db.insert_package(&pkg, "", bin, Some(Path::new("/custom")), None, true)
+                .unwrap();
+            let row = db.get_package("tool").unwrap();
+            assert_eq!(row.linked_dir(default_dir), None);
+            assert_eq!(row.exposed_link(default_dir), ExposedLink::Absent);
+        }
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_exposed_link_probes_the_recorded_dir_only() {
+        let path = test_db_path();
+        let db = init_db(&path);
+        let dir = path.with_extension("links");
+        let _ = std::fs::remove_dir_all(&dir);
+        let custom = dir.join("custom");
+        let default_dir = dir.join("default");
+        let binary = dir.join("tree").join("tool");
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, b"binary").unwrap();
+        ActiveManager::create_symlink_in(&custom, &binary, "tool").unwrap();
+        // The user's own file at the default path, which must not be judged
+        std::fs::create_dir_all(&default_dir).unwrap();
+        std::fs::write(ActiveManager::link_path(&default_dir, "tool"), b"users-own").unwrap();
+
+        db.insert_package(
+            &make_pkg("tool", "1.0.0"),
+            &binary.parent().unwrap().to_string_lossy(),
+            Some(&binary.to_string_lossy()),
+            Some(&custom),
+            None,
+            true,
+        )
+        .unwrap();
+        let row = db.get_package("tool").unwrap();
+        assert_eq!(
+            row.exposed_link(&default_dir),
+            ExposedLink::Owned(ActiveManager::link_path(&custom, "tool"))
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -1753,6 +2132,7 @@ mod tests {
             &pkg,
             "/install/path",
             Some("/bin/path"),
+            None,
             Some("/manifest"),
             true,
         )
@@ -1778,11 +2158,11 @@ mod tests {
         let path = test_db_path();
         let db = init_db(&path);
         let pkg1 = make_pkg("test-pkg", "1.0.0");
-        db.insert_package(&pkg1, "/path1", None, None, true)
+        db.insert_package(&pkg1, "/path1", None, None, None, true)
             .unwrap();
 
         let pkg2 = make_pkg("test-pkg", "2.0.0");
-        db.insert_package(&pkg2, "/path2", None, None, true)
+        db.insert_package(&pkg2, "/path2", None, None, None, true)
             .unwrap();
 
         let retrieved = db.get_package("test-pkg").unwrap();
@@ -1798,7 +2178,8 @@ mod tests {
         let path = test_db_path();
         let db = init_db(&path);
         let pkg = make_pkg("remove-me", "1.0.0");
-        db.insert_package(&pkg, "/path", None, None, true).unwrap();
+        db.insert_package(&pkg, "/path", None, None, None, true)
+            .unwrap();
         assert!(db.package_exists("remove-me").unwrap());
 
         db.remove_package("remove-me").unwrap();
@@ -1833,8 +2214,10 @@ mod tests {
 
         let pkg1 = make_pkg("alpha", "1.0.0");
         let pkg2 = make_pkg("beta", "2.0.0");
-        db.insert_package(&pkg1, "/a", None, None, true).unwrap();
-        db.insert_package(&pkg2, "/b", None, None, true).unwrap();
+        db.insert_package(&pkg1, "/a", None, None, None, true)
+            .unwrap();
+        db.insert_package(&pkg2, "/b", None, None, None, true)
+            .unwrap();
 
         let pkgs = db.list_packages().unwrap();
         assert_eq!(pkgs.len(), 2);
@@ -1862,7 +2245,8 @@ mod tests {
         let db = init_db(&path);
 
         let pkg = make_pkg("myapp", "1.0.0");
-        db.insert_package(&pkg, "/path", None, None, true).unwrap();
+        db.insert_package(&pkg, "/path", None, None, None, true)
+            .unwrap();
 
         let results = db.search_installed("myapp").unwrap();
         assert_eq!(results.len(), 1);
@@ -1880,7 +2264,8 @@ mod tests {
         let db = init_db(&path);
 
         let pkg = make_pkg("freeze-me", "1.0.0");
-        db.insert_package(&pkg, "/path", None, None, true).unwrap();
+        db.insert_package(&pkg, "/path", None, None, None, true)
+            .unwrap();
 
         assert!(!db.is_frozen("freeze-me").unwrap());
 
@@ -1945,7 +2330,8 @@ mod tests {
         assert_eq!(db.package_count().unwrap(), 0);
 
         let pkg = make_pkg("count-me", "1.0.0");
-        db.insert_package(&pkg, "/p", None, None, true).unwrap();
+        db.insert_package(&pkg, "/p", None, None, None, true)
+            .unwrap();
         assert_eq!(db.package_count().unwrap(), 1);
 
         drop(db);
@@ -1959,8 +2345,10 @@ mod tests {
 
         let pkg1 = make_pkg("frozen-pkg", "1.0.0");
         let pkg2 = make_pkg("thawed-pkg", "2.0.0");
-        db.insert_package(&pkg1, "/p1", None, None, true).unwrap();
-        db.insert_package(&pkg2, "/p2", None, None, true).unwrap();
+        db.insert_package(&pkg1, "/p1", None, None, None, true)
+            .unwrap();
+        db.insert_package(&pkg2, "/p2", None, None, None, true)
+            .unwrap();
 
         db.set_frozen("frozen-pkg", true).unwrap();
 
@@ -1978,7 +2366,8 @@ mod tests {
         let db = init_db(&path);
 
         let pkg = make_pkg("with-deps", "1.0.0");
-        db.insert_package(&pkg, "/p", None, None, true).unwrap();
+        db.insert_package(&pkg, "/p", None, None, None, true)
+            .unwrap();
 
         let deps = db.get_dependencies("with-deps").unwrap();
         assert_eq!(deps.len(), 2);
@@ -1995,7 +2384,8 @@ mod tests {
         let db = init_db(&path);
 
         let pkg = Package::new("no-deps", "1.0.0");
-        db.insert_package(&pkg, "/p", None, None, true).unwrap();
+        db.insert_package(&pkg, "/p", None, None, None, true)
+            .unwrap();
 
         let deps = db.get_dependencies("no-deps").unwrap();
         assert!(deps.is_empty());
@@ -2047,7 +2437,8 @@ mod tests {
         let db = init_db(&path);
 
         let pkg = make_pkg("sync-pkg", "1.0.0");
-        db.insert_package(&pkg, "/p", None, None, true).unwrap();
+        db.insert_package(&pkg, "/p", None, None, None, true)
+            .unwrap();
 
         db.sync_lockfile_from_installed().unwrap();
 
@@ -2064,7 +2455,7 @@ mod tests {
         let db = init_db(&path);
 
         let pkg = make_pkg("bin-pkg", "1.0.0");
-        db.insert_package(&pkg, "/install/path", Some("/bin/path"), None, true)
+        db.insert_package(&pkg, "/install/path", Some("/bin/path"), None, None, true)
             .unwrap();
 
         let retrieved = db.get_package("bin-pkg").unwrap();
@@ -2081,7 +2472,8 @@ mod tests {
         let db = init_db(&path);
 
         let pkg = make_pkg("dep-clear", "1.0.0");
-        db.insert_package(&pkg, "/p", None, None, true).unwrap();
+        db.insert_package(&pkg, "/p", None, None, None, true)
+            .unwrap();
 
         let deps_before = db.get_dependencies("dep-clear").unwrap();
         assert!(!deps_before.is_empty());
@@ -2119,7 +2511,7 @@ mod tests {
             vulnerabilities: Vec::new(),
         };
 
-        db.insert_package(&pkg, "/usr/lib", None, None, true)
+        db.insert_package(&pkg, "/usr/lib", None, None, None, true)
             .unwrap();
 
         let retrieved = db.get_package("system-pkg").unwrap();

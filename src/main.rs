@@ -185,7 +185,7 @@ mod integration_tests {
         assert_eq!(db.package_count().unwrap(), 0);
 
         let pkg = Package::new("integration-pkg", "1.0.0");
-        db.insert_package(&pkg, "/install/path", Some("/bin/path"), None, true)
+        db.insert_package(&pkg, "/install/path", Some("/bin/path"), None, None, true)
             .unwrap();
         assert_eq!(db.package_count().unwrap(), 1);
 
@@ -849,6 +849,7 @@ repo = "local-pkg"
             &pkg,
             &extract_dir.to_string_lossy(),
             Some(&binary_path.to_string_lossy()),
+            None,
             Some(&manifest_str),
             true,
         )

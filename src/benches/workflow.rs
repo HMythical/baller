@@ -54,6 +54,7 @@ pub fn bench_complete_workflow(c: &mut Criterion) {
                 &package,
                 "/install/path",
                 Some("/bin/path"),
+                None,
                 Some("/manifest"),
                 true,
             )

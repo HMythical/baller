@@ -5,15 +5,9 @@ use crate::context::AppContext;
 use crate::core::hooks::{run_hook, HookType};
 use crate::core::package::PackageSource;
 use crate::error::error::BallError;
-use crate::platform::common::PlatformManager;
+use crate::platform::common::{release_link, ExposedLink};
 use crate::utils::fs::confirm;
 use crate::utils::output::print_json;
-
-#[cfg(target_os = "linux")]
-use crate::platform::linux::LinuxManager as ActiveManager;
-
-#[cfg(target_os = "windows")]
-use crate::platform::windows::WindowsManager as ActiveManager;
 
 pub struct EjectOptions {
     pub force: bool,
@@ -115,6 +109,11 @@ pub fn execute_eject(
     // tree is the one the roster recorded, never a `<name>-<version>` path
     // rebuilt from it (#63). `--keep-bin` keeps the tree too, so the kept
     // link still resolves — the same outcome as Windows' kept copy.
+    //
+    // The link is the one in the directory the roster recorded, and only if
+    // baller made it (#51). It is probed before the tree goes: on Windows the
+    // probe compares the copy's bytes with the recorded binary in that tree.
+    let mut links_left: Vec<String> = Vec::new();
     if opts.keep_bin {
         tracing::info!(
             "{} leaving the linked binary and extract directory for {} in place",
@@ -122,9 +121,10 @@ pub fn execute_eject(
             installed.name.cyan()
         );
     } else {
+        let link = installed.exposed_link(&ctx.default_link_dir()?);
         ctx.downloader
             .remove_install_path(&installed.install_path)?;
-        ActiveManager::remove_symlink(&installed.name)?;
+        release_or_leave(&installed.name, &link, &mut links_left)?;
     }
 
     ctx.db.remove_package(package_name)?;
@@ -142,11 +142,12 @@ pub fn execute_eject(
                 }
                 tracing::info!("Removing unused dependency {}...", other_pkg.name.cyan());
                 // Same order and same `--keep-bin` meaning as the package
-                // itself: tree, then link, then row.
+                // itself: probe, tree, then link, then row.
                 if !opts.keep_bin {
+                    let link = other_pkg.exposed_link(&ctx.default_link_dir()?);
                     ctx.downloader
                         .remove_install_path(&other_pkg.install_path)?;
-                    ActiveManager::remove_symlink(&other_pkg.name)?;
+                    release_or_leave(&other_pkg.name, &link, &mut links_left)?;
                 }
                 ctx.db.remove_package(&other_pkg.name)?;
                 // Only a real, fully successful removal is reported.
@@ -197,10 +198,26 @@ pub fn execute_eject(
             "orphans_removed": orphans,
             "archive_purged": purged,
             "binary_kept": opts.keep_bin,
+            "links_left": links_left,
         }));
     }
 
     println!("{} {} ejected", "Ejected".red().bold(), package_name.cyan());
+    Ok(())
+}
+
+/// Remove `name`'s link if baller made it. Anything else at its link path is
+/// left in place with a warning and noted in `links_left`, the JSON signal
+/// for `--json`/`-q` callers, who never see warnings.
+fn release_or_leave(
+    name: &str,
+    link: &ExposedLink,
+    links_left: &mut Vec<String>,
+) -> Result<(), BallError> {
+    release_link(name, link)?;
+    if let ExposedLink::Foreign(path) = link {
+        links_left.push(path.to_string_lossy().to_string());
+    }
     Ok(())
 }
 

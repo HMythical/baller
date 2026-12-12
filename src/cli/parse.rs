@@ -205,7 +205,8 @@ pub enum CommandTypes {
         /// Ignore the manifest's declared dependencies
         #[arg(long = "no-deps")]
         no_deps: bool,
-        /// Link the binary into this directory instead of the default
+        /// Link the binary into this directory instead of the default;
+        /// remembered, so update, eject and later rebuilds use it too
         #[arg(long = "install-dir", value_name = "DIR")]
         install_dir: Option<String>,
         /// Build over an existing installation of the same package

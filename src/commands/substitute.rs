@@ -1,6 +1,6 @@
 use colored::Colorize;
 use serde_json::json;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::commands::draft::screen_artifact;
 use crate::commands::rollback::Session;
@@ -10,7 +10,7 @@ use crate::core::hooks::{run_hook, HookType};
 use crate::core::package::Package;
 use crate::core::registry::ensure_installable;
 use crate::error::error::BallError;
-use crate::platform::common::PlatformManager;
+use crate::platform::common::{recorded_dir, release_link, ExposedLink, PlatformManager};
 use crate::utils::fs::confirm;
 use crate::utils::output::print_json;
 
@@ -105,6 +105,10 @@ pub fn execute_substitute(
         new_package.cyan()
     );
 
+    // The replacement takes the old package's place, link directory
+    // included (#51); looked up before any hook runs.
+    let old_dir = old_link_dir(ctx, old_package)?;
+
     // S2: Run pre-install hooks for all packages first (before any changes)
     for dep_pkg in &packages {
         run_hook(
@@ -122,9 +126,9 @@ pub fn execute_substitute(
     // including dependencies the user already had, which go back to the
     // version they were at — so a failed substitution leaves the roster as
     // it found it (#59).
-    let mut session = Session::default();
+    let mut session = Session::new(ctx);
 
-    if let Err(e) = install_replacement(ctx, &pkg, &packages, &mut session) {
+    if let Err(e) = install_replacement(ctx, &pkg, &packages, old_dir.as_deref(), &mut session) {
         session.rollback(ctx);
         return Err(e);
     }
@@ -173,8 +177,21 @@ pub fn execute_substitute(
     Ok(())
 }
 
+/// The directory the old package's binary is linked in, if baller linked one.
+fn old_link_dir(ctx: &AppContext, old_package: &str) -> Result<Option<PathBuf>, BallError> {
+    match ctx.db.get_package(old_package) {
+        Ok(row) => Ok(row.linked_dir(&ctx.default_link_dir()?)),
+        Err(BallError::PackageNotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Install every resolved package (deps first, then the root — already in
 /// topological order), noting each step in `session`.
+///
+/// The root takes the old package's place, so when it has no roster row of
+/// its own it is linked in `old_dir`, where the old package is linked. Every
+/// other package is linked where its own row says, or in the default.
 ///
 /// Returns at the first failure without undoing anything; the caller rolls
 /// the session back.
@@ -182,6 +199,7 @@ fn install_replacement(
     ctx: &AppContext,
     root: &Package,
     packages: &[Package],
+    old_dir: Option<&Path>,
     session: &mut Session,
 ) -> Result<(), BallError> {
     let quiet = ctx.flags.is_quiet();
@@ -206,14 +224,20 @@ fn install_replacement(
         };
         let bin_path_str = Some(binary_path.to_string_lossy().to_string());
 
-        ActiveManager::create_symlink(&binary_path, &pkg_to_install.name)?;
-        session.linked();
-
         let is_root = pkg_to_install.name == root.name;
+        let link_dir = match old_dir {
+            Some(old_dir) if is_root => session.link_dir_or(old_dir),
+            _ => session.link_dir()?,
+        };
+        ActiveManager::create_symlink_in(&link_dir, &binary_path, &pkg_to_install.name)?;
+        session.linked(&link_dir);
+        let link_dir = recorded_dir(&link_dir)?;
+
         ctx.db.insert_package(
             pkg_to_install,
             &install_path,
             bin_path_str.as_deref(),
+            Some(&link_dir),
             None,
             is_root,
         )?;
@@ -244,14 +268,26 @@ fn install_replacement(
 /// substitution and the caller rolls the replacement back. The old link is
 /// removed first, so if the roster then cannot be changed the link is put
 /// back: the old package must come out of a failed substitution as it went in.
+///
+/// Only the link baller made, in the directory the old row records, is
+/// removed (#51); anything else at that path is left with a warning, and is
+/// not "put back" either, since it was never taken away.
 fn remove_old(ctx: &AppContext, old_package: &str) -> Result<(), BallError> {
-    let old_bin = match ctx.db.get_package(old_package) {
-        Ok(row) => row.bin_path,
-        Err(BallError::PackageNotFound(_)) => None,
+    let (link, relink) = match ctx.db.get_package(old_package) {
+        Ok(row) => {
+            let default_dir = ctx.default_link_dir()?;
+            let link = row.exposed_link(&default_dir);
+            let relink = match &link {
+                ExposedLink::Owned(_) => row.linked_dir(&default_dir).zip(row.bin_path),
+                _ => None,
+            };
+            (link, relink)
+        }
+        Err(BallError::PackageNotFound(_)) => (ExposedLink::Absent, None),
         Err(e) => return Err(e),
     };
 
-    ActiveManager::remove_symlink(old_package)?;
+    release_link(old_package, &link)?;
     match ctx.db.remove_package(old_package) {
         Ok(_) => Ok(()),
         Err(BallError::PackageNotFound(_)) => {
@@ -263,8 +299,10 @@ fn remove_old(ctx: &AppContext, old_package: &str) -> Result<(), BallError> {
             Ok(())
         }
         Err(e) => {
-            if let Some(bin) = old_bin {
-                if let Err(link_err) = ActiveManager::create_symlink(Path::new(&bin), old_package) {
+            if let Some((dir, bin)) = relink {
+                if let Err(link_err) =
+                    ActiveManager::create_symlink_in(&dir, Path::new(&bin), old_package)
+                {
                     tracing::debug!("{}: could not restore its link: {}", old_package, link_err);
                 }
             }

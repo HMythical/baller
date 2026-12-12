@@ -13,7 +13,7 @@ use crate::core::registry::{ensure_installable, ensure_source_supported, Registr
 use crate::error::error::BallError;
 use crate::http::cargo::install_cargo_package;
 use crate::http::system::install_system_package;
-use crate::platform::common::PlatformManager;
+use crate::platform::common::{recorded_dir, PlatformManager};
 use crate::security::GateOutcome;
 use crate::utils::output::print_json;
 
@@ -121,7 +121,7 @@ pub fn execute_draft(
     // Every step the loop takes is noted in `session`, so a failure partway
     // through the plan unwinds the packages already installed instead of
     // leaving a partial set behind (#59).
-    let mut session = Session::default();
+    let mut session = Session::new(ctx);
     let mut skipped: Vec<String> = Vec::new();
 
     if let Err(e) = install_plan(
@@ -198,7 +198,7 @@ fn install_plan(
 
             let is_root = pkg_to_install.name == root.name;
             ctx.db
-                .insert_package(pkg_to_install, "", None, None, is_root)?;
+                .insert_package(pkg_to_install, "", None, None, None, is_root)?;
             session.recorded();
             installed.insert(pkg_to_install.name.clone(), pkg_to_install.version.clone());
 
@@ -233,7 +233,7 @@ fn install_plan(
 
             let is_root = pkg_to_install.name == root.name;
             ctx.db
-                .insert_package(pkg_to_install, "", None, None, is_root)?;
+                .insert_package(pkg_to_install, "", None, None, None, is_root)?;
             session.recorded();
             installed.insert(pkg_to_install.name.clone(), pkg_to_install.version.clone());
 
@@ -297,8 +297,11 @@ fn install_plan(
         };
         let bin_path_str = Some(binary_path.to_string_lossy().to_string());
 
-        ActiveManager::create_symlink(&binary_path, &pkg_to_install.name)?;
-        session.linked();
+        // A `--force` reinstall stays in the directory its row records (#51)
+        let link_dir = session.link_dir()?;
+        ActiveManager::create_symlink_in(&link_dir, &binary_path, &pkg_to_install.name)?;
+        session.linked(&link_dir);
+        let link_dir = recorded_dir(&link_dir)?;
         tracing::info!(
             "{} symlinked to {}",
             "Linked".green(),
@@ -311,6 +314,7 @@ fn install_plan(
             pkg_to_install,
             &install_path,
             bin_path_str.as_deref(),
+            Some(&link_dir),
             None,
             is_root,
         )?;

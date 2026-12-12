@@ -2,6 +2,7 @@ use colored::Colorize;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 
 use crate::commands::draft::{report_blocked, screen_artifact, screen_binary, source_label};
 use crate::context::AppContext;
@@ -15,7 +16,7 @@ use crate::http::chocolatey::ChocolateyRegistry;
 use crate::http::github::GitHubRegistry;
 use crate::http::registry_api::BallerRegistryApi;
 use crate::http::system::install_system_package;
-use crate::platform::common::PlatformManager;
+use crate::platform::common::{recorded_dir, release_link, same_dir, ExposedLink, PlatformManager};
 use crate::security::GateOutcome;
 use crate::utils::output::print_json;
 
@@ -134,6 +135,11 @@ pub fn execute_build(ctx: &AppContext, path: &str, opts: &BuildOptions) -> Resul
         return build_cargo_package(ctx, &pkg, crate_name, &manifest_str);
     }
 
+    // Where to link, and what a `--force` build replaces there — probed
+    // before the new release is extracted over the recorded binary.
+    let link_dir = resolve_link_dir(ctx, &pkg.name, opts)?;
+    let previous = previous_link(ctx, &pkg.name)?;
+
     tracing::debug!(
         "fetching {} into cache {}",
         pkg.download_url
@@ -168,28 +174,19 @@ pub fn execute_build(ctx: &AppContext, path: &str, opts: &BuildOptions) -> Resul
     };
     let bin_path_str = Some(binary_path.to_string_lossy().to_string());
 
-    match &opts.install_dir {
-        Some(dir) => {
-            ActiveManager::create_symlink_in(Path::new(dir), &binary_path, &pkg.name)?;
-            tracing::info!("{} linked into {}", "Linked".green(), dir.cyan(),);
-        }
-        None => {
-            ActiveManager::create_symlink(&binary_path, &pkg.name)?;
-            tracing::info!(
-                "{} symlinked to {}",
-                "Linked".green(),
-                binary_path.display().to_string().cyan(),
-            );
-        }
-    }
+    ActiveManager::create_symlink_in(&link_dir, &binary_path, &pkg.name)?;
+    announce_link(opts, &binary_path);
+    let link_dir = recorded_dir(&link_dir)?;
 
     ctx.db.insert_package(
         &pkg,
         &install_path,
         bin_path_str.as_deref(),
+        Some(&link_dir),
         Some(&manifest_str),
         true,
     )?;
+    release_moved_link(&pkg.name, previous, &link_dir);
 
     let bin_path_ref = bin_path_str.as_deref().unwrap_or("");
     let post_env = [
@@ -331,6 +328,12 @@ fn report_plan(
 ) -> Result<(), BallError> {
     let already_installed = ctx.db.package_exists(&pkg.name).unwrap_or(false);
     let deps = pkg.dependencies.clone().unwrap_or_default();
+    // A system or cargo package is installed by its own tool and never
+    // linked, so there is no directory to report.
+    let install_dir = match &pkg.source {
+        PackageSource::System { .. } | PackageSource::Cargo { .. } => None,
+        _ => Some(planned_link_dir(ctx, &pkg.name, opts)?),
+    };
 
     if ctx.flags.json {
         return print_json(&json!({
@@ -341,7 +344,7 @@ fn report_plan(
             "source": source_label(&pkg.source),
             "download_url": pkg.download_url,
             "dependencies": deps,
-            "install_dir": opts.install_dir,
+            "install_dir": install_dir,
             "already_installed": already_installed,
             "dry_run": true,
             "referee": gate.to_json(),
@@ -366,8 +369,8 @@ fn report_plan(
     if let Some(hash) = &pkg.sha256 {
         println!("  {} {}", "Checksum:".yellow(), hash);
     }
-    if let Some(dir) = &opts.install_dir {
-        println!("  {} {}", "Install dir:".yellow(), dir);
+    if let Some(install_dir) = &install_dir {
+        println!("  {} {}", "Install dir:".yellow(), install_dir);
     }
     if deps.is_empty() {
         println!("  {} none", "Dependencies:".yellow());
@@ -418,7 +421,7 @@ fn build_system_package(
     install_system_package(manager, &pkg.name)?;
 
     ctx.db
-        .insert_package(pkg, "", None, Some(manifest_path), true)?;
+        .insert_package(pkg, "", None, None, Some(manifest_path), true)?;
 
     run_hook(
         &HookType::PostInstall,
@@ -468,7 +471,7 @@ fn build_cargo_package(
     install_cargo_package(crate_name)?;
 
     ctx.db
-        .insert_package(pkg, "", None, Some(manifest_path), true)?;
+        .insert_package(pkg, "", None, None, Some(manifest_path), true)?;
 
     run_hook(
         &HookType::PostInstall,
@@ -657,13 +660,163 @@ fn compile_cargo_project(dir: &Path) -> Result<(), BallError> {
     Ok(())
 }
 
-/// The bin directory a cargo project is linked into
-fn cargo_install_dir(opts: &BuildOptions) -> String {
+/// The directory a build links its binary into — for both build paths and
+/// both dry runs, so a dry run reports the directory a build would use.
+///
+/// `--install-dir`, made absolute against the current directory so the
+/// recorded directory still means the same place from anywhere else (#51);
+/// else the directory the package is already linked in, so a rebuild stays
+/// put (only `--install-dir` moves a link); else the default link directory.
+fn resolve_link_dir(
+    ctx: &AppContext,
+    name: &str,
+    opts: &BuildOptions,
+) -> Result<PathBuf, BallError> {
+    match chosen_link_dir(ctx, name, opts)? {
+        Some(dir) => Ok(dir),
+        None => ctx.default_link_dir(),
+    }
+}
+
+/// The part of [`resolve_link_dir`] that needs no default directory:
+/// `--install-dir`, else the directory the package's row records. `None`
+/// means the default — no `--install-dir`, and no row, a row with no binary,
+/// or a legacy row recorded before link directories were.
+fn chosen_link_dir(
+    ctx: &AppContext,
+    name: &str,
+    opts: &BuildOptions,
+) -> Result<Option<PathBuf>, BallError> {
+    if let Some(dir) = &opts.install_dir {
+        return std::path::absolute(dir).map(Some).map_err(|e| {
+            BallError::InvalidConfig(format!("invalid --install-dir '{}': {}", dir, e))
+        });
+    }
+
+    match ctx.db.get_package(name) {
+        Ok(row) if row.bin_path.as_deref().is_some_and(|bin| !bin.is_empty()) => {
+            Ok(row.link_dir.map(PathBuf::from))
+        }
+        Ok(_) | Err(BallError::PackageNotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The link directory a dry run reports. A dry run links nothing, so a
+/// default directory it cannot resolve (`HOME` unset) does not fail it.
+fn planned_link_dir(
+    ctx: &AppContext,
+    name: &str,
+    opts: &BuildOptions,
+) -> Result<String, BallError> {
+    let dir = match chosen_link_dir(ctx, name, opts)? {
+        Some(dir) => dir,
+        None => match ctx.default_link_dir() {
+            Ok(dir) => dir,
+            Err(_) => return Ok("the platform default".to_string()),
+        },
+    };
+    Ok(dir.to_string_lossy().to_string())
+}
+
+/// The link a `--force` build may leave behind in another directory.
+struct PreviousLink {
+    /// The directory the roster recorded it in
+    dir: PathBuf,
+    link: ExposedLink,
+    /// The entry as it was when probed, to tell whether it changed since
+    seen: Option<EntryStamp>,
+}
+
+/// Enough of an entry's metadata to tell that it was replaced.
+#[derive(Debug, PartialEq)]
+struct EntryStamp {
+    symlink: bool,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+fn entry_stamp(path: &Path) -> Option<EntryStamp> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    Some(EntryStamp {
+        symlink: metadata.file_type().is_symlink(),
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+    })
+}
+
+/// What the package's existing row has linked, probed before the build
+/// replaces anything: on Windows the probe compares the copy's bytes with
+/// the recorded binary, which a Cargo project's rebuild overwrites in place.
+fn previous_link(ctx: &AppContext, name: &str) -> Result<Option<PreviousLink>, BallError> {
+    let row = match ctx.db.get_package(name) {
+        Ok(row) => row,
+        Err(BallError::PackageNotFound(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    // The default directory is where a legacy row is linked, and the one
+    // Windows trusts outright. Without one (`HOME` unset) a recorded
+    // directory is still probed, trusting nothing — an empty path never
+    // resolves — and a legacy row's link cannot be found, so it is left.
+    let default_dir = match ctx.default_link_dir() {
+        Ok(dir) => dir,
+        Err(_) if row.link_dir.is_some() => PathBuf::new(),
+        Err(e) => {
+            tracing::debug!("not looking for {}'s previous link: {}", name, e);
+            return Ok(None);
+        }
+    };
+    let Some(dir) = row.linked_dir(&default_dir) else {
+        return Ok(None);
+    };
+    let link = row.exposed_link(&default_dir);
+    let seen = match &link {
+        ExposedLink::Owned(path) => entry_stamp(path),
+        _ => None,
+    };
+    Ok(Some(PreviousLink { dir, link, seen }))
+}
+
+/// After a build linked into `new_dir` and recorded it, drop the link the
+/// previous row had in another directory — if baller made it.
+///
+/// Directories are compared canonically: `sub/../bin` and `bin` are the same
+/// place, and there the new link has just replaced the old one. Elsewhere
+/// the old path is looked at again and released only if it still holds the
+/// entry the probe judged baller's, unchanged, so a link this build made is
+/// never removed whatever path led to it. The build has already succeeded,
+/// so a link that cannot be removed is a warning.
+fn release_moved_link(name: &str, previous: Option<PreviousLink>, new_dir: &Path) {
+    let Some(previous) = previous else {
+        return;
+    };
+    if same_dir(&previous.dir, new_dir) {
+        return;
+    }
+
+    let link = match previous.link {
+        ExposedLink::Owned(path) => match entry_stamp(&path) {
+            None => ExposedLink::Absent,
+            now if now == previous.seen => ExposedLink::Owned(path),
+            _ => ExposedLink::Foreign(path),
+        },
+        other => other,
+    };
+    if let Err(e) = release_link(name, &link) {
+        tracing::warn!("could not remove the old link for {}: {}", name, e);
+    }
+}
+
+/// The existing "Linked" progress line: the directory when `--install-dir`
+/// named one, the binary otherwise.
+fn announce_link(opts: &BuildOptions, binary_path: &Path) {
     match &opts.install_dir {
-        Some(dir) => dir.clone(),
-        None => ActiveManager::get_install_dir()
-            .map(|dir| dir.to_string_lossy().to_string())
-            .unwrap_or_else(|_| "the platform default".to_string()),
+        Some(dir) => tracing::info!("{} linked into {}", "Linked".green(), dir.cyan(),),
+        None => tracing::info!(
+            "{} symlinked to {}",
+            "Linked".green(),
+            binary_path.display().to_string().cyan(),
+        ),
     }
 }
 
@@ -679,7 +832,7 @@ fn report_cargo_plan(
 ) -> Result<(), BallError> {
     let already_installed = ctx.db.package_exists(&pkg.name).unwrap_or(false);
     let project_dir = dir.to_string_lossy().to_string();
-    let install_dir = cargo_install_dir(opts);
+    let install_dir = planned_link_dir(ctx, &pkg.name, opts)?;
     let expected_binary = locate_cargo_binary(release_dir, &meta.bin)
         .unwrap_or_else(|| release_dir.join(&cargo_binary_names(&meta.bin)[0]))
         .to_string_lossy()
@@ -788,6 +941,11 @@ fn build_cargo_project(ctx: &AppContext, dir: &Path, opts: &BuildOptions) -> Res
         &[],
     )?;
 
+    // Where to link, and what a `--force` build replaces there — probed
+    // before the compile overwrites the recorded binary.
+    let link_dir = resolve_link_dir(ctx, &pkg.name, opts)?;
+    let previous = previous_link(ctx, &pkg.name)?;
+
     tracing::info!("{} cargo build --release...", "Compiling".green(),);
     compile_cargo_project(dir)?;
 
@@ -804,25 +962,21 @@ fn build_cargo_project(ctx: &AppContext, dir: &Path, opts: &BuildOptions) -> Res
     // leaves the binary where cargo put it: it is the user's build output.
     screen_binary(ctx, &pkg, &binary_path)?;
 
-    match &opts.install_dir {
-        Some(install_dir) => {
-            ActiveManager::create_symlink_in(Path::new(install_dir), &binary_path, &pkg.name)?;
-            tracing::info!("{} linked into {}", "Linked".green(), install_dir.cyan(),);
-        }
-        None => {
-            ActiveManager::create_symlink(&binary_path, &pkg.name)?;
-            tracing::info!(
-                "{} symlinked to {}",
-                "Linked".green(),
-                binary_path.display().to_string().cyan(),
-            );
-        }
-    }
+    ActiveManager::create_symlink_in(&link_dir, &binary_path, &pkg.name)?;
+    announce_link(opts, &binary_path);
+    let link_dir = recorded_dir(&link_dir)?;
 
     let bin_path_str = binary_path.to_string_lossy().to_string();
 
-    ctx.db
-        .insert_package(&pkg, "", Some(&bin_path_str), Some(&manifest_str), true)?;
+    ctx.db.insert_package(
+        &pkg,
+        "",
+        Some(&bin_path_str),
+        Some(&link_dir),
+        Some(&manifest_str),
+        true,
+    )?;
+    release_moved_link(&pkg.name, previous, &link_dir);
 
     let post_env = [
         ("BALLER_INSTALL_PATH", project_dir.as_str()),

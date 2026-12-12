@@ -47,10 +47,10 @@ Where each phase sits per command:
 
 | Command | Phase A | Phase B |
 |---|---|---|
-| `draft` | On the full resolved plan, before the install loop | After extraction, before `create_symlink` |
+| `draft` | On the full resolved plan, before the install loop | After extraction, before `create_symlink_in` |
 | `update` | On the new version and any dependencies it pulls in | After extraction, **before** the old extract directory is pruned |
-| `substitute` | On the replacement and its dependencies, before the old package is ejected | After extraction, before `create_symlink` |
-| `build` (manifest) | On the one manifest package, after its download URL (and so its version) is resolved and before the `pre_install` hook | After extraction, before `create_symlink`; a block purges the download |
+| `substitute` | On the replacement and its dependencies, before the old package is ejected | After extraction, before `create_symlink_in` |
+| `build` (manifest) | On the one manifest package, after its download URL (and so its version) is resolved and before the `pre_install` hook | After extraction, before `create_symlink_in`; a block purges the download |
 | `build` (Cargo project) | On the crate's `crates.io` identity, before `cargo build --release` spends any compile time | On the single compiled binary, before it is linked; a block leaves the binary in place |
 
 **`build` performs no dependency resolution.** A manifest's `dependencies` are
@@ -392,7 +392,7 @@ Done noisy v1.0.0 drafted!
 | "Executable" means | the exec bit | `.exe` / `.bat` / `.cmd` |
 | Permission rules | setuid/setgid, world-writable | not applicable (`#[cfg(unix)]`-gated) |
 | Script dialects read as text | One shared list on every OS — `SCRIPT_EXTENSIONS` in `src/security/scan.rs` (`.sh`, `.py`, `.ps1`, `.bat`, `.vbs`, `.js`, …); a PowerShell or batch file is read on Linux exactly as on Windows | (same list) |
-| Install step the scan precedes | `symlink` into `~/.local/bin` | `fs::copy` into `%LOCALAPPDATA%\baller\bin` |
+| Install step the scan precedes | `symlink` into the link directory (`~/.local/bin` by default) | `fs::copy` into the link directory (`%LOCALAPPDATA%\baller\bin` by default) |
 
 The executable definition matches `find_binary_in_dir` (`src/utils/fs.rs`), so
 the scanner and the binary finder agree on what a program is.

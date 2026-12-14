@@ -622,8 +622,10 @@ linked and recorded — if BALLER made it, and if it is still the same entry it
 was before the build; anything else is left with a warning. Directories are
 compared after resolving symlinks and `..`, so `sub/../bin` and `bin` are the
 same place and the link just made is kept. A relative `--install-dir` is
-resolved against the current directory before anything is fetched; one that
-cannot be resolved, or an empty one, fails there.
+resolved against the current directory after the `pre_install` hook (step 4)
+and before anything is downloaded or compiled; one that cannot be resolved, or
+an empty one, fails there with `invalid --install-dir '<dir>': <reason>`. A
+dry run resolves it the same way for its plan.
 
 `--dry-run` reports that same link directory: the `Install dir:` line, and
 `install_dir` in `--json`, which is a path (the platform default included).

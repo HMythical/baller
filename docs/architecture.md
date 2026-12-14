@@ -136,10 +136,12 @@ that cannot be inspected (a permission error, say) is `Foreign`; a missing
 one, or a missing directory, is `Absent`.
 
 Every row baller links records the directory in the `link_dir` column of
-`installed_packages`, canonical (`fs::canonicalize`, so a `\\?\` path on
-Windows), after the link is made. `InstalledPackage::linked_dir(default)` reads
-it back — `NULL` (a row from before the column) means the platform default —
-and `InstalledPackage::exposed_link(default)` probes it. Relinks are sticky:
+`installed_packages`, canonical, after the link is made (`recorded_dir`:
+`fs::canonicalize`, then on Windows the `\\?\` prefix it adds is dropped when
+the plain drive path resolves to the same directory).
+`InstalledPackage::linked_dir(default)` reads it back — `NULL` (a row from
+before the column) means the platform default — and
+`InstalledPackage::exposed_link(default)` probes it. Relinks are sticky:
 `update`, `draft --force`, `substitute` and a rebuild without `--install-dir`
 link where the row records (`rollback::Session::link_dir`); only
 `build --install-dir` moves a link. Directories are compared canonically

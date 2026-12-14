@@ -32,6 +32,16 @@ cargo test -- --nocapture
 cargo test test_name
 ```
 
+Changes to the Linux build scripts (`build/linux/*.sh`) have their own
+plain-bash test, which needs no root:
+
+```bash
+bash build/linux/tests/test_build_scripts.sh
+```
+
+The scripts, `sudo` installs and the Docker images are described in the
+root [`CONTRIBUTING.md`](../CONTRIBUTING.md).
+
 ## Code Quality
 
 ```bash

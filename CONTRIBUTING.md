@@ -126,11 +126,12 @@ user's own credentials (`setpriv`, else `runuser`, else `su`), so every
 directory created for it and the binary are theirs and their next plain install
 can still replace it — and root never writes inside their home itself, where
 the user could redirect it with a symlink. `uninstall` removes that copy as the
-user too. An override directory inside that user's home is handled the same
-way; one anywhere else, and the system directory, stay root's. If the user
-cannot be looked up, the per-user copy is skipped with a warning and the system
-directory is still installed. A root shell opened through `sudo` (`sudo -i`, `sudo -s`,
-`sudo su`) keeps `SUDO_USER` and therefore also installs for the invoking user;
+user too. An override directory inside that user's home — as written, or once
+symlinks and a relative path are resolved — is handled the same way; one
+anywhere else, and the system directory, stay root's. If the user cannot be
+looked up, the per-user copy is skipped with a warning and the system
+directory is still installed. A root shell opened through `sudo` (`sudo -i`,
+`sudo -s`, `sudo su`) keeps `SUDO_USER` and therefore also installs for the invoking user;
 only a real root login, `su -` or `sudo su -` installs for root itself
 (`/root/.local/bin`). `sudo -u bob` installs as bob, into bob's home. Under
 `sudo` or `doas`, `install` never builds: with no release binary it stops with
@@ -181,6 +182,10 @@ real install directory (CI runs it, plus a real `sudo` install):
 ```bash
 bash build/linux/tests/test_build_scripts.sh
 ```
+
+It runs stub programs from a scratch directory under `TMPDIR`; if `/tmp` is
+mounted `noexec` it says so and stops — point `TMPDIR` at a directory that
+allows execution.
 
 **Docker builds.** `build/linux/docker/` has one Dockerfile per distribution —
 `Dockerfile.ubuntu` (24.04), `Dockerfile.fedora` (45) and `Dockerfile.alpine`
